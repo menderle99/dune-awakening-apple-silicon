@@ -1053,20 +1053,32 @@ phase_operators() {
     done < <(sort -n -k1,1 "$index")
     [ "$nwebhook" -gt 0 ] || warn "no ValidatingWebhookConfiguration found in $MANIFEST_DIR"
 
-    # The caBundle is injected by cert-manager's cainjector, not by us. Empty
-    # bundles mean every affected CR is about to become unmanageable.
-    sleep 5
-    local cfg bundle empty=0
-    while IFS= read -r cfg; do
-        [ -n "$cfg" ] || continue
-        bundle="$(trim "$(k get validatingwebhookconfiguration "$cfg" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)")"
-        if [ -z "$bundle" ]; then
-            empty=$((empty + 1))
-            warn "caBundle still empty in $cfg — cainjector may need a few more seconds"
-        fi
-    done <<EOF
+    # The caBundle is injected by cert-manager's cainjector, not by us. An empty
+    # bundle means every affected CR is about to become unmanageable: with
+    # failurePolicy Fail the API server rejects anything it cannot validate, and
+    # creating the world in phase 8 is the first thing that would hit it. So wait
+    # for the injection rather than sleeping a fixed five seconds and hoping —
+    # the previous version warned once and then reported the phase as successful.
+    local cfg bundle missing waited=0
+    while : ; do
+        missing=""
+        while IFS= read -r cfg; do
+            [ -n "$cfg" ] || continue
+            bundle="$(trim "$(k get validatingwebhookconfiguration "$cfg" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)")"
+            [ -n "$bundle" ] || missing="$missing $cfg"
+        done <<EOF
 $(k get validatingwebhookconfiguration -o name 2>/dev/null | sed 's|.*/||' | grep -i operator || true)
 EOF
+        [ -z "$missing" ] && break
+        [ "$waited" -lt 120 ] || die \
+"cert-manager never injected a CA bundle into:$missing
+   Those webhooks use failurePolicy: Fail, so world creation would be rejected.
+   Check the injector: colima ssh -- sudo k3s kubectl logs -n cert-manager \\
+     deploy/cert-manager-cainjector --tail=50"
+        [ "$waited" = 0 ] && info "  waiting for cert-manager to inject the webhook CA bundles"
+        sleep 5; waited=$((waited + 5))
+    done
+    ok "all webhook CA bundles injected"
     [ "$empty" -eq 0 ] && ok "webhook CA bundles injected"
 
     operators_ready || die "operators are applied but not all Available"
