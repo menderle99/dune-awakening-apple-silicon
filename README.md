@@ -107,6 +107,59 @@ the Coriolis settings appear to be server-only. There is no list from Funcom, an
 tells you which is which — if a setting has no effect, try it on the client before assuming the
 server is broken.
 
+### NPCs jump forward once a second and wander out of their camps
+
+Not a Mac problem — I verified this one on native x86 too (see below). On build
+`2051294-0-shipping` (1.4.10.4) enemies get launched forward roughly once per second, leave their
+camps, and end up far out in the desert. The server log fills up with:
+
+```
+LogBTTask_RunGASAbility: Warning: TryActivateAbility: Failed to find GameplayAbilitySpecHandle
+  for /Game/Dune/GadgetsAbilities/SuspensorJump/GA_SuspensorJump_C
+```
+
+That warning is a symptom. The jump comes from the anti-stuck system: `BTService_CheckIsStuck`
+runs every second in `BT_SoldierBase` and asks the navigation component whether the pawn stands on
+a valid nav grid cell — it does **not** measure movement. On failure it sets `IsStuck`, and the
+stuck branch (which outranks combat) runs `BT_JumpToNavigable`: first `GA_SuspensorJump`, which can
+never be granted for these NPC types, then the fallback `LaunchCharacter(forward, Z=400)`. That is
+the visible jump. The tree clears the flag, the service re-raises it a second later, forever.
+
+You can switch the whole loop off. Add to `Saved/UserSettings/UserEngine.ini`:
+
+```ini
+[ConsoleVariables]
+Ai.Dune.CheckIsStuck=0
+```
+
+Restart the game server afterwards (`./dune-ctl.sh restart-hagga` in my setup) — there is no hot
+reload for this.
+
+**Know the trade-off before you do it.** The jumping stops, but the NPCs then do not move at all:
+they stand still and shoot, and only dodging still works. The stuck check was not lying — those
+NPCs genuinely cannot path. Turning it off silences the alarm, not the fault. For quiet PvE
+building that is a clear improvement; for anything that needs patrolling or moving enemies it is
+not a fix.
+
+To see what the navigation subsystem is actually doing, you need two more lines — all of its
+messages are `Display` on a category that defaults to `Warning`, so by default you see nothing:
+
+```ini
+[ConsoleVariables]
+Ai.Dune.debug.bPrintNavBuildMessage=1
+
+[Core.Log]
+DuneAI=Verbose
+```
+
+**Why I am confident this is not the emulation layer:** I ran the identical depot natively on x86
+(Windows/WSL2, Docker, same image, same logging) and compared. `Initializing DuneNavGrid` reports
+identical server extents, `Navmesh was built` is 0 on both, `Navmesh was rebuilt ... volume: (None)`
+appears on both, and `Failed to load AttractorSlot animations` occurs **exactly 1967 times on each
+platform**. A bit-identical error count rules out a runtime or emulation fault — these are
+properties of the shipped content. My current best explanation is a content regression in this
+build; a server I play on that runs an older build shows none of this.
+
 ### When the server vanishes from the browser
 
 Almost always the token. This failure is genuinely deceptive: everything stays green — all pods
