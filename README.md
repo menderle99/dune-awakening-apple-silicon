@@ -70,7 +70,8 @@ decides whether a map can be selected in the client.
 
 ```bash
 ./scripts/dune-bootstrap.sh network   # after every VM restart — forwarding is not persistent
-./scripts/dune-patch.sh               # re-apply the one-byte fix if the image was re-unpacked
+./scripts/dune-patch.sh               # the old one-byte patch — superseded, see below
+make -C scripts/atomic-emulation prove   # show what the byte patch costs, and that the handler fixes it
 ./scripts/dune-set-token.sh           # when the token expires or you rotate it
 ./scripts/dune-teardown.sh            # remove everything (keeps the download)
 ```
@@ -124,12 +125,28 @@ restart.
 
 Four things stood between "download the server" and "it runs on a Mac":
 
-**One byte in the server binary.** Rosetta for Linux cannot execute an atomic instruction whose
-operand straddles a 16-byte boundary, and Unreal's replication code does exactly that when it marks
-a property dirty. Hagga Basin died at the same instruction every single time, about 50 ms after
-startup finished. Replacing the `lock` prefix with a no-op fixes it. This one is genuinely novel:
-Rosetta 2 on macOS survives the same instruction because the kernel emulates it, but a Linux guest
-has no such thing.
+**An atomic instruction Rosetta cannot execute.** Rosetta for Linux raises `SIGBUS` when a
+lock-prefixed read-modify-write straddles a 16-byte boundary, and Unreal's replication code does
+exactly that when it marks a property dirty. Hagga Basin died at the same instruction every single
+time, about 50 ms after startup finished. Rosetta 2 on macOS survives the same instruction because
+the kernel emulates it; a Linux guest has nothing equivalent.
+
+The obvious fix — overwrite the `lock` prefix with a no-op — works and is one byte, but it is
+wrong: it does not skip the *fault*, it skips the *atomicity*. Measured on the real server image,
+eight threads incrementing the same counter 100,000 times each landed at 195,046 of 800,000. Three
+quarters of the increments vanished, and with them the property updates they were supposed to mark.
+
+[`scripts/atomic-emulation/`](scripts/atomic-emulation/) does it properly instead: an `LD_PRELOAD`
+library catches the `SIGBUS`, decodes the instruction, performs the increment under a lock, sets the
+arithmetic flags, advances `RIP` and resumes. Same eight-thread test: exactly 800,000. The server
+runs on its **unmodified** binary and does not crash. `make prove` runs both halves of that
+comparison.
+
+Two details that cost time. Unreal installs its own `SIGBUS` handler during startup and would have
+displaced ours, so the library interposes `sigaction` and keeps itself installed while remembering
+the engine's handler as a fallback. And anything the decoder does not recognise with certainty —
+including any address that does not match `si_addr` exactly — is chained to that fallback rather
+than guessed at; a mis-decoded fault would corrupt state silently.
 
 **The operators had to be rebuilt.** Funcom ships the server as four Kubernetes operators, but the
 Linux depot contains only their images — the manifests that install them are baked into a Windows
