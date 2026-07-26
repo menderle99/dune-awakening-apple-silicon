@@ -48,6 +48,39 @@ most likely to bite large C++ codebases with hand-rolled lock-free counters — 
 databases. If you have a `SIGBUS` under Rosetta for Linux and the fault address is not a multiple
 of the access size, this is very probably your bug.
 
+### Reproducing it in a minute, without Dune
+
+[`scripts/atomics-test/`](scripts/atomics-test/) is a self-contained reproducer: it executes one
+atomic add at every offset 0–16 into a 64-byte-aligned buffer, catching signals, and prints what
+happened. Build it three ways and the picture is unambiguous. Measured on an M5 Max, macOS 26.5.2:
+
+| offset | crosses 16-byte granule | native arm64 (`ldaddal`) | Rosetta 2 on macOS (`lock xadd`) | **Rosetta for Linux** (`lock xadd`) |
+|---|---|---|---|---|
+| 0, 4, 8 | no | ok | ok | ok |
+| 9–15 | **yes** | **SIGBUS** | ok | **SIGBUS** |
+| 16 | no | ok | ok | ok |
+
+Three things fall out of this at once. The rule is *not* "unaligned faults" — unaligned is fine as
+long as the access stays inside one 16-byte granule; that is exactly what `FEAT_LSE2` guarantees,
+and it is why bugs of this kind look so maddeningly intermittent. Rosetta for Linux behaves like
+the bare metal, so it is passing the fault straight through. And macOS does not — which raises the
+question of how.
+
+The timing answers it. Same instruction, same machine, under Rosetta 2:
+
+```
+offset 0   (within  16B granule):     1.66 ns/op
+offset 9   (CROSSES 16B granule):  1076.56 ns/op
+```
+
+A factor of 650 is not hardware tolerance, it is a trap into the kernel and an emulated
+instruction — matching XNU's own "misaligned atomic emulation" machinery and the
+[LKML statement][rfc] that "both XNU and NT kernels support unaligned atomic emulation for their
+respective x86 emulators". This also disposes of a popular explanation: Apple's TSO bit
+(`ACTLR_EL1.EnTSO`) is often credited with making unaligned atomics work, including as a
+self-described guess in [lewurm's gist][lewurm]. It cannot be that — Rosetta for Linux runs in TSO
+mode too, and faults anyway. The difference is the guest kernel, not the memory model.
+
 [lewurm]: https://gist.github.com/lewurm/527dd29aec1bd6103548d505146f3c98
 [rfc]: https://lkml.iu.edu/hypermail/linux/kernel/2511.2/01679.html
 
@@ -142,6 +175,16 @@ dirty-tracking counter on a server with a handful of players, a lost increment i
 non-event — at worst a replication update is deferred by a frame. Do not reach for this
 transformation on a *reference* count, where a lost decrement is a use-after-free.
 
+Removing a `lock` prefix by overwriting one byte is not an exotic trick, incidentally: the Linux
+kernel does exactly this at runtime in `alternatives_smp_unlock()` when it patches a kernel built
+for SMP down to a uniprocessor machine. It swaps `0xF0` for `0x3E` (a DS segment override, inert
+in 64-bit mode) rather than `0x90`, which keeps it a single instruction instead of two. Either
+works here; `0x90` is what we deployed and verified.
+
+Be honest with yourself about what you are trading, though. You are exchanging a deterministic
+crash for a silent data race. That is a good trade when the counter is advisory and the crash is
+total, and a terrible one otherwise.
+
 The patch covers every `RepIndex`, including 15 (the other value that crosses), because all the
 property setters funnel through the same thunk into this one leaf function.
 
@@ -205,24 +248,61 @@ native x86 it is a timing race and usually wins; under emulation the timing shif
 every time. Being slower made a latent bug deterministic — which is a decent argument for testing
 on slow platforms.
 
-**AVX2 works under Rosetta, and the folklore is out of date.** The server requires AVX2 and the
-widely repeated claim is that Rosetta cannot do it. It can. But verify it properly:
-`grep avx2 /proc/cpuinfo` is a hardcoded string under Rosetta and proves nothing, and a test that
-merely doesn't crash proves nothing either, because the compiler may have folded the instructions
-away. [`scripts/avx-test/avx2-verify.c`](scripts/avx-test/avx2-verify.c) checks actual computed
-results — `vpermd`, `vpgatherdd`, `vpermq`, `vpsllvd`, `vfmadd` — with a value passed in at
-runtime. All pass.
+**AVX2 works under Rosetta for Linux — but only since macOS 26, and the folklore is out of date in
+both directions.** The server requires AVX2, and the widely repeated claim is that Rosetta cannot do
+it at all. That claim was true when it was written and Apple's own documentation said so; the
+docs were quietly reversed, and today they read: Rosetta translates all x86-64 instructions
+including AVX and AVX2, but not AVX-512.
+
+The trap is that "Rosetta" means two different implementations. Rosetta 2 (Mac apps) gained AVX2 in
+macOS 15.0; Rosetta *for Linux* is a separate translator and did not have it through macOS 15.4 —
+tracked publicly in [an Apple forum thread](https://developer.apple.com/forums/thread/769486),
+[an OrbStack issue](https://github.com/orbstack/orbstack/issues/530) and
+[a Lima cpuid dump](https://github.com/lima-vm/lima/issues/3195). The cleanest evidence for when it
+changed is a SQL Server container that runs on macOS 15.6.1 (because it detects no AVX and takes the
+fallback path) and switches to the AVX path on macOS 26 —
+[same container, both results](https://github.com/microsoft/mssql-docker/issues/942).
+
+So for this project, macOS 26 is not a nice-to-have — without it the server dies on `SIGILL` before
+any of the rest matters. Verify it on your own machine rather than trusting either version of the
+folklore; see [above](#verifying-avx2-yourself).
+
+One rough edge to be aware of: the AVX implementation in Rosetta for Linux still carries an
+assertion in its signal handling (`xsave_header.xfeatures == kSupportedXFeatureBits` in
+`ThreadContextSignals.cpp`) that fires when a signal is delivered while AVX state is live. It is
+present in 26.5.2. If you ever see *that* crash, it is Rosetta, not your setup.
 
 ## Requirements
 
-The chip generation is not the interesting variable; RAM and macOS version are.
+The chip *generation* is not the interesting variable. The macOS version and the amount of RAM are.
 
 | | |
 |---|---|
-| Mac | Any Apple Silicon. The fault and the fix are architectural, not chip-specific — ARM atomics have required alignment since ARMv8.1. |
-| macOS | AVX2 support in Rosetta arrived in macOS 15.x. Verify on your own machine with the test above before assuming anything. |
-| RAM | **The real constraint.** Hagga Basin alone sits at ~11 GiB idle; give the VM 32 GB. 8 GB and 16 GB Macs are out — not for lack of CPU, but for lack of memory. |
+| Mac | Any Apple Silicon generation. Rosetta translates AVX2 in software onto NEON, which is 128 bits wide on every Apple chip, so there is nothing to differentiate. AVX2 under Rosetta is documented working on M1 and M2. Likewise the SIGBUS: ARM atomics have required 16-byte-granule alignment since FEAT_LSE2, which every Apple chip from the M1 onward has. |
+| macOS | **26.0 or newer, and this is a hard floor.** Careful: there are two different Rosettas. Rosetta 2 for Mac apps has done AVX2 since macOS 15.0 — but Rosetta *for Linux* did not, all the way through macOS 15.4, and only gained it in macOS 26. Apple documents this nowhere; the [feature list is a single string inside the translator binary](#verifying-avx2-yourself). On macOS 15 the server will `SIGILL` immediately. |
+| RAM | **The binding constraint.** Hagga Basin sits at ~11 GiB idle and the battlegroup holds ~14 GiB warm; entering Deep Desert pulls another ~15 GiB. Give the VM 32–40 GiB, which means a **64 GB host** for comfort and 48 GB as a floor. That rules out every 8/16/24 GB Mac and the 32 GB Pro models. The smallest sensible machine is an M1 Max with 64 GB — note that this is a *memory* limit, not a performance one. |
+| CPU | 6–8 vCPUs, on a chip with at least 8 performance cores, leaving 2 cores for the host. Virtualization.framework does not allow core pinning: the guest sees generic vCPUs scheduled as high-QoS host threads. Over-provisioning on a 4P chip stalls host and guest alike. |
 | Disk | ~60 GB for the VM. |
+
+**Verified on:** M5 Max, macOS 26.5.2. On an M1 Max or M2 Max with macOS 26 everything documented
+here *should* behave identically — AVX2 is proven on both chips, and the SIGBUS cause is
+architectural rather than microarchitectural. But nobody has actually run it there. If you do,
+please report back; that is the one open question real hardware could settle.
+
+### Verifying AVX2 yourself
+
+Do not trust `/proc/cpuinfo` (hardcoded under Rosetta) and do not trust "it didn't crash" (the
+compiler may have folded the instructions away). Build and run
+[`scripts/avx-test/`](scripts/avx-test/), which checks computed results against expected values
+with a runtime input. You can also look at what the translator itself advertises:
+
+```
+$ strings -a /Library/Apple/usr/libexec/oah/RosettaLinux/rosetta | grep "fpu tsc de cx8"
+… movbe fma avx f16c rdrand bmi1 avx2 bmi2
+```
+
+There is exactly one such string and no non-AVX variant, so on macOS 26 these features are
+reported unconditionally. On macOS 15 that string does not list them.
 
 Ports: UDP 7777–7810, TCP 31982. There is no direct IP connect — the server registers with Funcom
 and shows up in the server browser, and if a port is wrong it simply never appears, with no error
@@ -235,6 +315,7 @@ anywhere.
 | [`scripts/dune-patch.sh`](scripts/dune-patch.sh) | Applies (or reverts) the one-byte fix in the unpacked containerd layers. Idempotent, verifies 25 bytes of surrounding code before touching anything, refuses unknown builds. Re-run after any cluster rebuild — the patch lives in the unpacked layer, not in the image. |
 | [`scripts/dune-status.sh`](scripts/dune-status.sh) | Battlegroup, `farm_state` (the `ready`/`alive` flags that decide whether a map is selectable), pods, server sets. Auto-detects the namespace. |
 | [`scripts/rearch.py`](scripts/rearch.py) | Rewrites an OCI tarball's `architecture` from amd64 to arm64. Needed because containerd's CRI layer hides foreign-architecture images — `ctr images import` succeeds but kubelet never sees them. Metadata only; Rosetta runs the amd64 code regardless. |
+| [`scripts/atomics-test/`](scripts/atomics-test/) | The minimal reproducer for the whole finding: one atomic add at every offset, in three environments. `make run-mac` and `make run-linux`. Nothing Dune-specific — use it to check any Rosetta setup. |
 | [`scripts/avx-test/`](scripts/avx-test/) | The AVX2 verification described above. |
 
 Two more fixes worth knowing if you assemble the stack yourself: .NET services crash under Rosetta
