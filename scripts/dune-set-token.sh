@@ -128,11 +128,27 @@ fi
 # Read the CR on stdin and emit a JSON patch. Neither the old nor the new token
 # is ever passed as an argument.
 PATCH="$(k get battlegroup "$BG" -n "$NS" -o json | TOKEN="$TOKEN" python3 -c '
-import json, os, re, sys
+import base64, json, os, re, sys
 doc = json.load(sys.stdin)
 new = os.environ["TOKEN"]
-pat = re.compile(r"(ServiceAuthToken=)([A-Za-z0-9._-]+)")
 ops = []
+
+# Match the JWT itself rather than a ServiceAuthToken= prefix. The prefix form is
+# what the server sets use in their launch arguments, but the director, gateway
+# and text router receive the same token as a bare environment variable value —
+# an earlier version keyed on the prefix, silently missed those three, and left
+# them authenticating with a revoked token while claiming success.
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+def is_fls_token(tok):
+    # Only touch Funcom tokens. Anything else that happens to look like a JWT —
+    # a Kubernetes service account token, say — must be left alone.
+    try:
+        seg = tok.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        return "HostId" in json.loads(base64.urlsafe_b64decode(seg))
+    except Exception:
+        return False
 
 def esc(p):
     return str(p).replace("~", "~0").replace("/", "~1")
@@ -144,8 +160,8 @@ def walk(node, path):
     elif isinstance(node, list):
         for i, value in enumerate(node):
             walk(value, path + [str(i)])
-    elif isinstance(node, str) and "ServiceAuthToken=" in node:
-        replaced = pat.sub(lambda m: m.group(1) + new, node)
+    elif isinstance(node, str) and "eyJ" in node:
+        replaced = JWT.sub(lambda m: new if is_fls_token(m.group(0)) else m.group(0), node)
         if replaced != node:
             ops.append({"op": "replace",
                         "path": "/" + "/".join(esc(p) for p in path),
@@ -165,18 +181,44 @@ else
 fi
 
 # --- verify, because reporting success without looking is how we got here -----
-FP="$(printf '%s' "$TOKEN" | cut -d. -f2 | cut -c1-24)"
-LEFT="$(k get battlegroup "$BG" -n "$NS" -o json 2>/dev/null \
-        | grep -o 'ServiceAuthToken=[A-Za-z0-9._-]*' | cut -d. -f2 | cut -c1-24 \
-        | grep -cv "^$FP$" || true)"
-SEC_OK=1
-if [ -n "$SECRET" ]; then
-    k get secret "$SECRET" -n "$NS" -o jsonpath='{.data.FuncomLiveServices__ServiceAuthToken}' 2>/dev/null \
-        | base64 -d 2>/dev/null | grep -q "$FP" || SEC_OK=0
-fi
-[ "$LEFT" = "0" ] || die "$LEFT launch arguments still carry the old token — the patch did not apply"
-[ "$SEC_OK" = "1" ] || die "the secret still carries the old token — the patch did not apply"
-printf '  verified: no stale token left in the secret or the CR\n'
+# Sweep every Funcom token in the whole namespace, not just the places we
+# expected to find them, and report where any survivor sits.
+STALE="$(k get battlegroup,secret -n "$NS" -o json 2>/dev/null | TOKEN="$TOKEN" python3 -c '
+import base64, json, os, re, sys
+new = os.environ["TOKEN"]
+doc = json.load(sys.stdin)
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+bad = set()
+
+def check(tok, where):
+    try:
+        seg = tok.split(".")[1]; seg += "=" * (-len(seg) % 4)
+        if "HostId" not in json.loads(base64.urlsafe_b64decode(seg)):
+            return
+    except Exception:
+        return
+    if tok != new:
+        bad.add(where)
+
+for item in doc.get("items", []):
+    kind = item.get("kind", "?")
+    name = item.get("metadata", {}).get("name", "?")
+    where = kind + "/" + name
+    for tok in JWT.findall(json.dumps(item)):
+        check(tok, where)
+    for key, value in (item.get("data") or {}).items():
+        try:
+            decoded = base64.b64decode(value).decode()
+        except Exception:
+            continue
+        for tok in JWT.findall(decoded):
+            check(tok, f"{where}:{key}")
+
+print(" ".join(sorted(bad)))
+')"
+[ -z "$STALE" ] || die "a stale token survives in: $STALE
+   The patch did not apply everywhere. Nothing was restarted."
+printf '  verified: every Funcom token in the namespace is the new one\n'
 
 # --- restart what actually reads it -------------------------------------------
 if [ "$RESTART" = "1" ]; then
