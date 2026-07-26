@@ -81,6 +81,31 @@ Funcom's own lifecycle tool works too, once the cluster is up — start, stop, b
 colima ssh -- bash ~/dune-depot/linux-depot/scripts/battlegroup.sh
 ```
 
+### Settings that appear not to work
+
+Some settings have to be present on the **client** as well, not just the server. Inventory capacity
+is the clearest example: set it only on the server and the database dutifully records the new
+limit, the server reports it, and the game still stops you at the default. Verified the hard way —
+the row said 875, the player could carry 175.
+
+Add the same keys to `%LOCALAPPDATA%\DuneSandbox\Saved\Config\Windows\Game.ini` on the machine
+you play on:
+
+```ini
+[/Script/DuneSandbox.InventorySystemSettings]
+PlayerInventoryStartingVolumeCapacity=875.000000
+PlayerInventoryStartingSize=100
+
+[/Script/DuneSandbox.BuildingSettings]
+m_MaxNumLandclaimSegments=12
+m_bBuildingRestrictionLimitsEnabled=False
+```
+
+Known to need both sides: inventory capacity and the building/landclaim limits. Loot-on-death and
+the Coriolis settings appear to be server-only. There is no list from Funcom, and nothing in any log
+tells you which is which — if a setting has no effect, try it on the client before assuming the
+server is broken.
+
 ### When the server vanishes from the browser
 
 Almost always the token. This failure is genuinely deceptive: everything stays green — all pods
