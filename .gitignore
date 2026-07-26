@@ -1,0 +1,21 @@
+# Never commit game binaries or Funcom images — see README, "What this repo does not contain"
+*.tar
+*.vhdx
+*.pak
+DuneSandboxServer-Linux-Shipping*
+linux-depot/
+depot/
+
+# Build output
+*.o
+avx2-verify
+t_avx*
+t_base
+t_cpuid
+t_deep
+
+# Logs and local state
+*.log
+crashlogs/
+__pycache__/
+.DS_Store
