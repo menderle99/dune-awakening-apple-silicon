@@ -297,6 +297,38 @@ assertion in its signal handling (`xsave_header.xfeatures == kSupportedXFeatureB
 `ThreadContextSignals.cpp`) that fires when a signal is delivered while AVX state is live. It is
 present in 26.5.2. If you ever see *that* crash, it is Rosetta, not your setup.
 
+## This is translation, not emulation
+
+The reflexive objection to running a server on a Mac is that people have tried it in UTM and it was
+unusably slow. That is true, and it is a different thing from what happens here. The giveaway in
+those reports is the guest presenting as a *Skylake* CPU: that is QEMU's synthetic processor model,
+which means every instruction — including the entire Linux kernel — is being emulated in software.
+
+Here the Linux kernel runs **natively as arm64** on Apple's hypervisor, at hardware speed. Only the
+x86-64 game binaries go through Rosetta, which translates them to ARM code ahead of time and caches
+the result. Nothing pretends to be a Skylake, because nothing is pretending to be a CPU at all.
+
+Same source, same machine (M5 Max), three ways —
+[`scripts/perf-test/`](scripts/perf-test/), `make run`:
+
+| workload | native arm64 | x86-64 via Rosetta | x86-64 via QEMU |
+|---|---|---|---|
+| integer / hashing | 0.42 s | 0.42 s (1.0×) | 0.45 s (1.1×) |
+| pointer chase, 64 MB | 3.01 s | 3.32 s (1.1×) | 3.47 s (1.2×) |
+| floating point | 0.12 s | 0.13 s (1.1×) | **4.25 s (35×)** |
+| memcpy | 53.4 GB/s | 54.2 GB/s | **2.6 GB/s (20× slower)** |
+
+Rosetta lands within about ten percent of native on this hardware. QEMU is competitive only where
+the workload is bound by memory latency and its overhead hides in the stalls; on floating point and
+bulk copies — physics, transforms, replication buffers, exactly what a game server does all day —
+it is one to two orders of magnitude behind.
+
+That is the whole answer to "someone tried it and it was bad": they were emulating, not translating.
+
+One honest caveat: these are microbenchmarks. Nobody has profiled the actual game server against
+native x86 hardware, and syscall-heavy paths carry more translation overhead than tight loops do.
+What can be said is that a player connected, spawned, crafted and fought without complaint.
+
 ## Requirements
 
 The chip *generation* is not the interesting variable. The macOS version and the amount of RAM are.
