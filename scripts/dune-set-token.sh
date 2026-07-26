@@ -39,8 +39,22 @@ while [ $# -gt 0 ]; do
 done
 
 k() { colima ssh --profile "$PROFILE" -- sudo k3s kubectl "$@" </dev/null; }
-kin() { colima ssh --profile "$PROFILE" -- sudo k3s kubectl "$@"; }
 die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
+
+# kubectl patch has no way to take a patch on stdin, and the patch contains the
+# token — which rules out -p "$patch", because arguments are visible to every
+# process on the machine. So the patch goes into a private file inside the VM and
+# kubectl reads it with --patch-file.
+VM_PATCH=/tmp/.dune-token-patch.json
+cleanup() { colima ssh --profile "$PROFILE" -- sudo rm -f "$VM_PATCH" </dev/null 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+patch_via_file() {  # patch_via_file <type> <kind> <name>  <<< patch json
+    colima ssh --profile "$PROFILE" -- \
+        sudo sh -c "umask 077; cat > $VM_PATCH" || return 1
+    k patch "$2" "$3" -n "$NS" --type="$1" --patch-file "$VM_PATCH" >/dev/null || return 1
+    cleanup
+}
 
 # --- read the token, never via argv (the process list is world readable) ------
 if [ -n "$TOKEN_FILE" ]; then
@@ -103,7 +117,7 @@ for item in json.load(sys.stdin).get("items", []):
 if [ -n "$SECRET" ]; then
     B64="$(printf '%s' "$TOKEN" | base64 | tr -d '\n')"
     printf '{"data":{"FuncomLiveServices__ServiceAuthToken":"%s"}}' "$B64" \
-        | kin patch secret -n "$NS" "$SECRET" --type=merge -p "$(cat)" >/dev/null \
+        | patch_via_file merge secret "$SECRET" \
         || die "could not patch secret $SECRET"
     printf '  secret %s updated\n' "$SECRET"
 else
@@ -145,18 +159,38 @@ COUNT="$(printf '%s' "$PATCH" | python3 -c 'import json,sys; print(len(json.load
 if [ "$COUNT" = "0" ]; then
     printf '  no token references in the CR — nothing to patch\n'
 else
-    printf '%s' "$PATCH" | kin patch battlegroup "$BG" -n "$NS" --type=json -p "$(cat)" >/dev/null \
+    printf '%s' "$PATCH" | patch_via_file json battlegroup "$BG" \
         || die "could not patch the battlegroup CR"
     printf '  %s launch arguments in the CR updated\n' "$COUNT"
 fi
 
+# --- verify, because reporting success without looking is how we got here -----
+FP="$(printf '%s' "$TOKEN" | cut -d. -f2 | cut -c1-24)"
+LEFT="$(k get battlegroup "$BG" -n "$NS" -o json 2>/dev/null \
+        | grep -o 'ServiceAuthToken=[A-Za-z0-9._-]*' | cut -d. -f2 | cut -c1-24 \
+        | grep -cv "^$FP$" || true)"
+SEC_OK=1
+if [ -n "$SECRET" ]; then
+    k get secret "$SECRET" -n "$NS" -o jsonpath='{.data.FuncomLiveServices__ServiceAuthToken}' 2>/dev/null \
+        | base64 -d 2>/dev/null | grep -q "$FP" || SEC_OK=0
+fi
+[ "$LEFT" = "0" ] || die "$LEFT launch arguments still carry the old token — the patch did not apply"
+[ "$SEC_OK" = "1" ] || die "the secret still carries the old token — the patch did not apply"
+printf '  verified: no stale token left in the secret or the CR\n'
+
 # --- restart what actually reads it -------------------------------------------
 if [ "$RESTART" = "1" ]; then
-    printf '  restarting the director and the game servers\n'
-    k delete pod -n "$NS" -l 'app.kubernetes.io/component in (battlegroup-director,server-gateway)' \
+    # Funcom labels these with `role`, not with the app.kubernetes.io/* set.
+    # A selector that matches nothing deletes nothing and reports success, which
+    # leaves the old token running in memory while every file on disk looks right.
+    printf '  restarting the workloads that read the token\n'
+    BEFORE="$(k get pods -n "$NS" -l 'role in (igw-battlegroup-director,igw-server-gateway,igw-server,igw-text-router)' --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$BEFORE" -gt 0 ] || die "no pods matched the restart selector — labels may have changed.
+   Check with: colima ssh -- sudo k3s kubectl get pods -n $NS --show-labels"
+    k delete pod -n "$NS" \
+        -l 'role in (igw-battlegroup-director,igw-server-gateway,igw-server,igw-text-router)' \
         >/dev/null 2>&1 || true
-    k delete pod -n "$NS" --field-selector=status.phase=Running \
-        -l 'igw.funcom.com/serverset' >/dev/null 2>&1 || true
+    printf '  %s pod(s) restarted\n' "$BEFORE"
     printf '\nDone. Give it a minute, then check that the heartbeat is accepted again:\n'
     printf '  ./scripts/dune-status.sh\n'
     printf '  colima ssh -- sudo k3s kubectl logs -n %s -l app.kubernetes.io/component=battlegroup-director --tail=20 | grep -i heartbeat\n' "$NS"
