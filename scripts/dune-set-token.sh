@@ -1,0 +1,165 @@
+#!/bin/bash
+# Replace the Funcom self-hosting token in a running battlegroup.
+#
+# You need this whenever the token is rotated — because it expired, because it
+# leaked, or because you revoked it. The symptom of a stale token is unmistakable
+# once you know it: Director_InitializeDirector still succeeds, but every
+# heartbeat comes back
+#
+#   403 ACCESS_DENIED — Could not find service authorization information
+#   for Battlegroup: sh-<hostid>-<suffix>
+#
+# and the server quietly drops out of the in-game server list while every pod
+# stays happily Running. Nothing crashes. Ask how we know.
+#
+# The token lives in two places, which is why doing this by hand is a bad idea:
+#   * the gateway Secret (FuncomLiveServices__ServiceAuthToken)
+#   * roughly thirty copies inside the BattleGroup CR, one per server set, as
+#     -ini:engine:[FuncomLiveServices]:ServiceAuthToken=… in the launch arguments
+#
+# Usage:
+#   ./dune-set-token.sh --token-file ~/.dune-fls-token
+#   ./dune-set-token.sh                      # silent prompt
+#   ./dune-set-token.sh --token-file X --no-restart   # patch only, restart later
+
+set -euo pipefail
+
+TOKEN_FILE=""
+RESTART=1
+PROFILE="${COLIMA_PROFILE:-default}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --token-file) TOKEN_FILE="${2:?}"; shift 2 ;;
+        --no-restart) RESTART=0; shift ;;
+        --profile)    PROFILE="${2:?}"; shift 2 ;;
+        -h|--help)    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+
+k() { colima ssh --profile "$PROFILE" -- sudo k3s kubectl "$@" </dev/null; }
+kin() { colima ssh --profile "$PROFILE" -- sudo k3s kubectl "$@"; }
+die() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
+
+# --- read the token, never via argv (the process list is world readable) ------
+if [ -n "$TOKEN_FILE" ]; then
+    [ -f "$TOKEN_FILE" ] || die "token file not found: $TOKEN_FILE"
+    perms="$(stat -f '%Lp' "$TOKEN_FILE")"
+    case "$perms" in 600|400) ;; *) printf 'warning: %s has mode %s — chmod 600 it\n' "$TOKEN_FILE" "$perms" >&2 ;; esac
+    TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+else
+    printf 'Self-hosting token (input hidden): ' >&2
+    IFS= read -r -s TOKEN < /dev/tty
+    printf '\n' >&2
+fi
+[ -n "$TOKEN" ] || die "empty token"
+
+# --- validate before touching anything ----------------------------------------
+# A wrong token here is worse than no token: the battlegroup name is derived from
+# the HostId, so a token from a different account can never authorise this world.
+TOKEN_HOSTID="$(printf '%s' "$TOKEN" | python3 -c '
+import base64, json, sys
+tok = sys.stdin.read().strip()
+parts = tok.split(".")
+if len(parts) != 3:
+    sys.exit("not a JWT (expected three dot-separated parts)")
+seg = parts[1] + "=" * (-len(parts[1]) % 4)
+try:
+    payload = json.loads(base64.urlsafe_b64decode(seg))
+except Exception as exc:
+    sys.exit(f"could not decode the JWT payload: {exc}")
+host = payload.get("HostId")
+if not host:
+    sys.exit("no HostId in the token payload")
+print(host)
+' 2>&1)" || die "$TOKEN_HOSTID"
+
+NS="$(k get ns -o name 2>/dev/null | sed 's|namespace/||' | grep '^funcom-seabass-' | head -1 | tr -d '\r')"
+[ -n "$NS" ] || die "no funcom-seabass-* namespace found — is the cluster up?"
+BG="${NS#funcom-seabass-}"
+
+# sh-<hostid lowercased>-<suffix>
+EXPECT="sh-$(printf '%s' "$TOKEN_HOSTID" | tr '[:upper:]' '[:lower:]')-"
+case "$BG" in
+    "$EXPECT"*) ;;
+    *) die "this token belongs to HostId $TOKEN_HOSTID, so its battlegroups are named
+   ${EXPECT}<suffix> — but the world here is $BG.
+   A token from a different Funcom account cannot authorise this world. Either
+   use the right token, or rebuild the world with this one:
+     ./scripts/dune-bootstrap.sh world" ;;
+esac
+
+printf 'battlegroup %s (HostId %s)\n' "$BG" "$TOKEN_HOSTID"
+
+# --- patch the Secret ---------------------------------------------------------
+SECRET="$(k get secret -n "$NS" -o json 2>/dev/null | python3 -c '
+import json, sys
+for item in json.load(sys.stdin).get("items", []):
+    if "FuncomLiveServices__ServiceAuthToken" in (item.get("data") or {}):
+        print(item["metadata"]["name"]); break
+' | tr -d '\r')"
+
+if [ -n "$SECRET" ]; then
+    B64="$(printf '%s' "$TOKEN" | base64 | tr -d '\n')"
+    printf '{"data":{"FuncomLiveServices__ServiceAuthToken":"%s"}}' "$B64" \
+        | kin patch secret -n "$NS" "$SECRET" --type=merge -p "$(cat)" >/dev/null \
+        || die "could not patch secret $SECRET"
+    printf '  secret %s updated\n' "$SECRET"
+else
+    printf '  no gateway secret found — skipping\n'
+fi
+
+# --- patch every copy in the CR ----------------------------------------------
+# Read the CR on stdin and emit a JSON patch. Neither the old nor the new token
+# is ever passed as an argument.
+PATCH="$(k get battlegroup "$BG" -n "$NS" -o json | TOKEN="$TOKEN" python3 -c '
+import json, os, re, sys
+doc = json.load(sys.stdin)
+new = os.environ["TOKEN"]
+pat = re.compile(r"(ServiceAuthToken=)([A-Za-z0-9._-]+)")
+ops = []
+
+def esc(p):
+    return str(p).replace("~", "~0").replace("/", "~1")
+
+def walk(node, path):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            walk(value, path + [key])
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            walk(value, path + [str(i)])
+    elif isinstance(node, str) and "ServiceAuthToken=" in node:
+        replaced = pat.sub(lambda m: m.group(1) + new, node)
+        if replaced != node:
+            ops.append({"op": "replace",
+                        "path": "/" + "/".join(esc(p) for p in path),
+                        "value": replaced})
+
+walk(doc, [])
+print(json.dumps(ops))
+')"
+
+COUNT="$(printf '%s' "$PATCH" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+if [ "$COUNT" = "0" ]; then
+    printf '  no token references in the CR — nothing to patch\n'
+else
+    printf '%s' "$PATCH" | kin patch battlegroup "$BG" -n "$NS" --type=json -p "$(cat)" >/dev/null \
+        || die "could not patch the battlegroup CR"
+    printf '  %s launch arguments in the CR updated\n' "$COUNT"
+fi
+
+# --- restart what actually reads it -------------------------------------------
+if [ "$RESTART" = "1" ]; then
+    printf '  restarting the director and the game servers\n'
+    k delete pod -n "$NS" -l 'app.kubernetes.io/component in (battlegroup-director,server-gateway)' \
+        >/dev/null 2>&1 || true
+    k delete pod -n "$NS" --field-selector=status.phase=Running \
+        -l 'igw.funcom.com/serverset' >/dev/null 2>&1 || true
+    printf '\nDone. Give it a minute, then check that the heartbeat is accepted again:\n'
+    printf '  ./scripts/dune-status.sh\n'
+    printf '  colima ssh -- sudo k3s kubectl logs -n %s -l app.kubernetes.io/component=battlegroup-director --tail=20 | grep -i heartbeat\n' "$NS"
+else
+    printf '\nDone. Not restarted — the pods keep using the old token until they are.\n'
+fi

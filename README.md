@@ -329,9 +329,24 @@ $ strings -a /Library/Apple/usr/libexec/oah/RosettaLinux/rosetta | grep "fpu tsc
 There is exactly one such string and no non-AVX variant, so on macOS 26 these features are
 reported unconditionally. On macOS 15 that string does not list them.
 
-Ports: UDP 7777–7810, TCP 31982. There is no direct IP connect — the server registers with Funcom
-and shows up in the server browser, and if a port is wrong it simply never appears, with no error
-anywhere.
+Ports: UDP 7777–7810, TCP 31982. There is no direct IP connect. The director registers with Funcom
+Live Services using your token, reports the address from `node-external-ip`, and the client reads
+that address out of Funcom's server list — so the server appears in the browser rather than being
+dialled directly. Two consequences worth internalising:
+
+- Whatever address ends up in `farm_state.game_addr` is what clients are told to connect to. On a
+  home setup that is the Mac's LAN address, so only machines on the same network can join. Reaching
+  it from outside means putting the WAN address there and forwarding the ports on the router.
+- If anything in that chain is wrong — a port, the address, or the token — the server simply never
+  appears. There is no error in the client and nothing in the game log. Check
+  `./scripts/dune-status.sh` and the director's heartbeat instead.
+
+**A stale token looks like a healthy cluster.** Once the token is revoked or expired,
+`Director_InitializeDirector` still succeeds — it only proves the account exists — while every
+heartbeat is refused with `403 ACCESS_DENIED: Could not find service authorization information for
+Battlegroup`. Every pod stays Running, both maps stay `ready` and `alive`, and the server silently
+vanishes from the browser. If your server disappears for no visible reason, read the director log
+before anything else, and fix it with [`dune-set-token.sh`](scripts/dune-set-token.sh).
 
 ## Scripts
 
@@ -339,6 +354,7 @@ anywhere.
 |---|---|
 | [`scripts/dune-patch.sh`](scripts/dune-patch.sh) | Applies (or reverts) the one-byte fix in the unpacked containerd layers. Idempotent, verifies 25 bytes of surrounding code before touching anything, refuses unknown builds. Re-run after any cluster rebuild — the patch lives in the unpacked layer, not in the image. |
 | [`scripts/dune-status.sh`](scripts/dune-status.sh) | Battlegroup, `farm_state` (the `ready`/`alive` flags that decide whether a map is selectable), pods, server sets. Auto-detects the namespace. |
+| [`scripts/dune-set-token.sh`](scripts/dune-set-token.sh) | Swap the self-hosting token in a running world. It lives in the gateway Secret *and* in ~30 launch arguments inside the BattleGroup CR, so doing it by hand is a poor idea. Verifies the token's HostId matches the world before changing anything. |
 | [`scripts/rearch.py`](scripts/rearch.py) | Rewrites an OCI tarball's `architecture` from amd64 to arm64. Needed because containerd's CRI layer hides foreign-architecture images — `ctr images import` succeeds but kubelet never sees them. Metadata only; Rosetta runs the amd64 code regardless. |
 | [`scripts/atomics-test/`](scripts/atomics-test/) | The minimal reproducer for the whole finding: one atomic add at every offset, in three environments. `make run-mac` and `make run-linux`. Nothing Dune-specific — use it to check any Rosetta setup. |
 | [`scripts/avx-test/`](scripts/avx-test/) | The AVX2 verification described above. |
