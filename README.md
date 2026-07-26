@@ -32,7 +32,8 @@ One command builds everything: the VM, the Steam download, k3s, the operators, t
 and the port forwarding. Budget about 40 minutes, most of it downloading.
 
 ```bash
-git clone <this repo> && cd dune-awakening-apple-silicon
+git clone https://github.com/menderle99/dune-awakening-apple-silicon.git
+cd dune-awakening-apple-silicon
 ./scripts/dune-bootstrap.sh
 ```
 
