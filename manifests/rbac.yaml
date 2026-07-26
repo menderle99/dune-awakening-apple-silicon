@@ -1,0 +1,285 @@
+# RBAC for the four self-hosting operators
+# =========================================
+#
+# Identity and permissions for battlegroup / database / server / utilities.
+# Everything here is ordinary kubebuilder scaffolding, written from the observed
+# behaviour of a working cluster (see manifests/README.md, "Where the numbers come from").
+#
+# WHAT IS DELIBERATELY *NOT* IN THIS FILE
+# ---------------------------------------
+# The four big per-operator permission sets — battlegroupoperator-manager-role,
+# databaseoperator-manager-role, serveroperator-manager-role,
+# utilitiesoperator-manager-role — are already shipped by Funcom in the Linux depot:
+#
+#     <depot>/images/operators/crds/rbac-update.yaml
+#
+# That file is applied together with the CRDs (see README, step 3). We deliberately do
+# not restate those roles here:
+#
+#   * they are Funcom's content and belong to their depot, not to this repository;
+#   * they change with the operator version, and a hand-copied duplicate would rot
+#     silently — a missing verb shows up as a reconcile loop that logs "forbidden"
+#     once and then goes quiet;
+#   * their file is the authoritative one anyway.
+#
+# The ClusterRoleBindings below reference those roles *by name*. Applying this file
+# without rbac-update.yaml produces bindings pointing at non-existent ClusterRoles:
+# Kubernetes accepts that silently, and the operators then fail on every API call.
+# Apply the depot's rbac-update.yaml first.
+#
+# The two shared cluster-scoped roles (proxy, metrics reader) and the shared
+# leader-election Role *are* here — they are generic kube-rbac-proxy / controller-runtime
+# boilerplate with no Funcom-specific content.
+
+# ---------------------------------------------------------------------------
+# 1. Identities
+# ---------------------------------------------------------------------------
+# One ServiceAccount per operator. No annotations, no imagePullSecrets: the operator
+# images are side-loaded into the node's containerd image store, never pulled from
+# registry.funcom.com (which is not publicly reachable). See README.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: battlegroupoperator-controller-manager
+  namespace: funcom-operators
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: databaseoperator-controller-manager
+  namespace: funcom-operators
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: serveroperator-controller-manager
+  namespace: funcom-operators
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: utilitiesoperator-controller-manager
+  namespace: funcom-operators
+
+# ---------------------------------------------------------------------------
+# 2. Leader election (namespace-scoped, shared by all four)
+# ---------------------------------------------------------------------------
+# All four managers run with --leader-elect. controller-runtime holds a Lease in its
+# own namespace (leases named battlegroup.igw.funcom.com, database.igw.funcom.com,
+# server.igw.funcom.com, utilities.igw.funcom.com). The configmaps + events verbs are
+# what the older configmap-based lock and the event recorder need; keeping them costs
+# nothing and matches what the operators ask for.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: operators-leader-election-role
+  namespace: funcom-operators
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: battlegroupoperator-leader-election-rolebinding
+  namespace: funcom-operators
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: operators-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: battlegroupoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: databaseoperator-leader-election-rolebinding
+  namespace: funcom-operators
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: operators-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: databaseoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: serveroperator-leader-election-rolebinding
+  namespace: funcom-operators
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: operators-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: serveroperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: utilitiesoperator-leader-election-rolebinding
+  namespace: funcom-operators
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: operators-leader-election-role
+subjects:
+  - kind: ServiceAccount
+    name: utilitiesoperator-controller-manager
+    namespace: funcom-operators
+
+# ---------------------------------------------------------------------------
+# 3. Shared cluster-scoped roles
+# ---------------------------------------------------------------------------
+# kube-rbac-proxy authenticates and authorises every request to the metrics endpoint by
+# delegating to the API server. That is the only reason these two verbs exist.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: operators-proxy-role
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+# Nothing in this stack is bound to this role. It exists so that a scrape identity
+# (Prometheus, or you with a token) can be granted /metrics access without inventing a
+# new role. Harmless to keep, and its absence is confusing when you later add metrics.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: operators-metrics-reader
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+
+# ---------------------------------------------------------------------------
+# 4. Cluster role bindings
+# ---------------------------------------------------------------------------
+# Two per operator:
+#   *-manager-rolebinding  -> the operator's own permission set (from the depot's
+#                             crds/rbac-update.yaml — see the note at the top)
+#   *-proxy-rolebinding    -> the shared kube-rbac-proxy delegation role
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: battlegroupoperator-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: battlegroupoperator-manager-role   # provided by depot crds/rbac-update.yaml
+subjects:
+  - kind: ServiceAccount
+    name: battlegroupoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: databaseoperator-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: databaseoperator-manager-role      # provided by depot crds/rbac-update.yaml
+subjects:
+  - kind: ServiceAccount
+    name: databaseoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: serveroperator-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: serveroperator-manager-role        # provided by depot crds/rbac-update.yaml
+subjects:
+  - kind: ServiceAccount
+    name: serveroperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: utilitiesoperator-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: utilitiesoperator-manager-role     # provided by depot crds/rbac-update.yaml
+subjects:
+  - kind: ServiceAccount
+    name: utilitiesoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: battlegroupoperator-proxy-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: operators-proxy-role
+subjects:
+  - kind: ServiceAccount
+    name: battlegroupoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: databaseoperator-proxy-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: operators-proxy-role
+subjects:
+  - kind: ServiceAccount
+    name: databaseoperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: serveroperator-proxy-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: operators-proxy-role
+subjects:
+  - kind: ServiceAccount
+    name: serveroperator-controller-manager
+    namespace: funcom-operators
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: utilitiesoperator-proxy-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: operators-proxy-role
+subjects:
+  - kind: ServiceAccount
+    name: utilitiesoperator-controller-manager
+    namespace: funcom-operators

@@ -1,0 +1,110 @@
+# kube-scheduler configuration — the memory-focused-scheduler profile
+# ====================================================================
+#
+# !! THIS IS NOT A KUBERNETES OBJECT. DO NOT `kubectl apply` IT. !!
+#
+# KubeSchedulerConfiguration is a component config file, not an API resource. It is read
+# by the scheduler process at startup. Inside the colima VM it belongs at
+#
+#     /etc/rancher/k3s/scheduler.yaml        (root:root, 0600 is fine)
+#
+# and is wired in through k3s's own config file /etc/rancher/k3s/config.yaml:
+#
+#     node-external-ip: <the Mac's LAN address>
+#     kube-scheduler-arg:
+#       - config=/etc/rancher/k3s/scheduler.yaml
+#     kubelet-arg:
+#       - "eviction-hard=memory.available<100Mi,nodefs.available<1%,nodefs.inodesFree<1%,imagefs.available<1%,imagefs.inodesFree<1%"
+#       - image-gc-high-threshold=99
+#       - image-gc-low-threshold=98
+#
+# Both files must be in place BEFORE k3s starts. k3s reads config.yaml once at boot;
+# editing it on a running server changes nothing until the service is restarted.
+#
+#
+# IS THE SECOND PROFILE ACTUALLY NEEDED?  — YES. Verified, not assumed.
+# ---------------------------------------------------------------------
+# The capture notes for this project flagged an apparent contradiction: no workload named
+# `memory-focused-scheduler` exists anywhere in the cluster, yet the game server pods run
+# fine — so perhaps the server-operator binds them itself and the profile is decoration.
+#
+# It is not. Checked against the live, working cluster before teardown:
+#
+#   1. The two game server pods request the profile and are bound:
+#
+#        NAME                          SCHEDULERNAME             NODE     PHASE
+#        ...-sg-overmap-pod-2          memory-focused-scheduler  colima   Running
+#        ...-sg-survival-1-pod-1       memory-focused-scheduler  colima   Running
+#
+#      with status.conditions[type=PodScheduled] = True. Every other pod in the cluster
+#      (operators, cert-manager, database, message queues, gateway, director, filebrowser)
+#      uses default-scheduler. Only the actual game servers use this profile.
+#
+#   2. The reason no such *workload* exists is that a scheduling profile is not a separate
+#      scheduler process. k3s runs exactly one embedded kube-scheduler, and this file gives
+#      that one process two profiles. A pod's spec.schedulerName selects a profile, not a
+#      deployment. Looking for a Deployment by that name will always come up empty, on any
+#      cluster, correctly configured or not.
+#
+#   3. The scheduler really did load it. k3s logs its component invocations, and the boot
+#      that produced the working cluster shows:
+#
+#        Running kube-scheduler --authentication-kubeconfig=... --bind-address=127.0.0.1
+#          --config=/etc/rancher/k3s/scheduler.yaml --kubeconfig=... --leader-elect=false
+#          --profiling=false --secure-port=10259 ...
+#
+#      Earlier boots of the same VM — before config.yaml existed — show the identical line
+#      *without* --config. That is the whole difference.
+#
+#   4. The server-operator does not bind pods itself. On the game server pod, managed-field
+#      ownership shows `schedulerName` written by manager `operator` (the server-operator,
+#      copying it out of the ServerGroup spec in Funcom's world template) while `nodeName`
+#      is claimed by no manager at all — the signature of a binding performed through the
+#      pods/binding subresource, i.e. by a scheduler.
+#
+# Conclusion: REQUIRED, not optional. Without this file the game server pods are created
+# normally, pass admission, and then sit in Pending forever with no events and no error —
+# no scheduler is watching for that profile name, so nothing ever reports a problem. It is
+# a genuinely silent failure, which is why it is worth being sure about.
+#
+#
+# WHY default-scheduler IS LISTED BELOW
+# -------------------------------------
+# Supplying a KubeSchedulerConfiguration replaces the built-in profile list; it does not
+# extend it. Omit the default-scheduler entry and everything that does not explicitly ask
+# for memory-focused-scheduler — CoreDNS, cert-manager, the operators, the database, the
+# message queues — goes Pending. Keep both entries.
+#
+#
+# WHAT THE PROFILE DOES
+# ---------------------
+# It adds NodeResourcesFit to the score plugins with weight 2, doubling the influence of
+# fit-by-resources when ranking nodes. On the single-node setup this repository targets it
+# changes nothing measurable: with one node there is nothing to rank. It matters because
+# Funcom's world template stamps this schedulerName onto every game server pod, so the
+# profile has to exist by name — and because a game server pod requests tens of gigabytes
+# of memory (the world template asks for 40Gi and 15Gi on the two large maps), which is
+# exactly the case a multi-node deployment would want weighted more heavily.
+#
+# Reproduce it as-is. This is not the place to tune scheduling.
+---
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+
+# k3s generates this kubeconfig for its embedded scheduler. The path is fixed by k3s;
+# leave it alone unless you have moved the k3s data directory.
+clientConnection:
+  kubeconfig: /var/lib/rancher/k3s/server/cred/scheduler.kubeconfig
+
+profiles:
+  # Profile 1 — the stock scheduler, unmodified. Everything that does not name a profile
+  # lands here. Present only so that supplying this file does not remove it.
+  - schedulerName: default-scheduler
+
+  # Profile 2 — what the game server pods ask for by name.
+  - schedulerName: memory-focused-scheduler
+    plugins:
+      score:
+        enabled:
+          - name: NodeResourcesFit
+            weight: 2

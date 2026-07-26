@@ -1,0 +1,591 @@
+# The four self-hosting operators: Services + Deployments
+# ========================================================
+#
+# Funcom's Linux depot ships the operator *images* and the CRDs, but nothing that
+# installs them — their operator.sh only ever does `kubectl set image` / `kubectl replace`
+# on an installation that already exists. On the official setup that installation lives
+# pre-baked inside an Alpine VHDX. This file is the missing piece: it creates what the
+# VHDX would otherwise hand you.
+#
+# TEMPLATING
+# ----------
+# One placeholder, ${OPERATOR_VERSION}, is the image tag. It must match the tag inside
+# the depot's image tarballs, which is also written to
+#
+#     <depot>/images/operators/version.txt
+#
+# Render before applying:
+#
+#     export OPERATOR_VERSION="$(cat <depot>/images/operators/version.txt)"
+#     envsubst < manifests/operators.yaml | kubectl apply -f -
+#
+# The images are referenced by their registry.funcom.com name but are never pulled from
+# there — that registry is not publicly reachable and there is no imagePullSecret in the
+# namespace. The tags resolve against the node's local containerd image store, which is
+# why imagePullPolicy is IfNotPresent everywhere and why the bootstrap side-loads the
+# tarballs into /var/lib/rancher/k3s/agent/images/ first. On Apple Silicon the tarballs
+# additionally get their architecture field rewritten (scripts/rearch.py); containerd's
+# CRI hides foreign-arch images from the kubelet otherwise.
+#
+# SHAPE
+# -----
+# All four follow the same kubebuilder two-container pattern:
+#
+#   manager          the operator itself, /app/operator, everything configured by flags
+#                    (no environment variables at all), health on :8081, webhook on :9443
+#   kube-rbac-proxy  guards the manager's plain-HTTP metrics endpoint on 127.0.0.1:8080
+#                    and re-exposes it as authenticated HTTPS on :8443
+#
+# Ports 8080 (metrics upstream) and 8081 (health) are intentionally not declared as
+# containerPorts — declaring a containerPort is documentation, not a firewall, and the
+# original does not declare them either.
+#
+# kube-rbac-proxy: quay.io/brancz/kube-rbac-proxy:v0.18.1 is the upstream image and is
+# pinned here on purpose. Older manifests in the wild reference bitnami/kube-rbac-proxy;
+# that repository no longer exists, so anything copied from them fails with ImagePullBackOff.
+#
+# RESOURCES — DELIBERATE DEVIATION FROM THE ORIGINAL
+# --------------------------------------------------
+# The original deployments carry `resources: {}` — no requests, no limits, on any
+# container. We do not reproduce that, and this is the one place where these manifests
+# knowingly differ in behaviour rather than only in wording.
+#
+# Reason: on a single-node k3s inside a colima VM there is no other node to bleed into.
+# During this project a livelocking db-utils pod grew without bound, and because nothing
+# in the namespace had a memory limit the kubelet's eviction threshold was reached at the
+# node level — the VM ground to a halt and took healthy pods with it. Limits turn "the
+# whole VM dies" into "one container gets OOMKilled and restarts", which is a diagnosable
+# failure instead of a hang.
+#
+# The numbers are sized from measured steady state on a working cluster (manager ~40 MiB
+# / 1-2 mCPU, kube-rbac-proxy ~9 MiB / 1 mCPU) with generous headroom for reconcile
+# storms and informer cache growth — the BattleGroup CR alone is ~61 KB:
+#
+#   manager          requests 10m / 64Mi     limits 500m / 512Mi   (~12x steady state)
+#   kube-rbac-proxy  requests  5m / 32Mi     limits 100m / 128Mi   (~14x steady state)
+#
+# CPU limits throttle rather than kill, so 500m is a safety valve against a busy loop
+# starving the node, not a performance target. If an operator is OOMKilled, raise the
+# memory limit — do not remove it.
+#
+# Everything else that Kubernetes defaults (strategy, progressDeadlineSeconds,
+# revisionHistoryLimit, dnsPolicy, restartPolicy, terminationMessage*, the secret volume's
+# defaultMode, schedulerName: default-scheduler) is left out. The API server fills in
+# exactly the values the original shows.
+
+# ===========================================================================
+# Services
+# ===========================================================================
+# Two per operator:
+#   *-controller-manager-metrics-svc   8443 -> the kube-rbac-proxy sidecar
+#   *-webhook-svc                       443 -> the manager's webhook listener on 9443
+#
+# The webhook Service names are load-bearing three times over: the Certificates in
+# webhooks.yaml sign exactly these DNS names, and the ValidatingWebhookConfigurations
+# dial exactly these names. Rename one and you must rename all three.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: battlegroupoperator-controller-manager-metrics-svc
+  namespace: funcom-operators
+  labels:
+    control-plane: battlegroup-controller-manager
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: battlegroup-controller-manager
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: https
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: battlegroupoperator-webhook-svc
+  namespace: funcom-operators
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: battlegroup-controller-manager
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: 9443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: databaseoperator-controller-manager-metrics-svc
+  namespace: funcom-operators
+  labels:
+    control-plane: database-controller-manager
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: database-controller-manager
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: https
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: databaseoperator-webhook-svc
+  namespace: funcom-operators
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: database-controller-manager
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: 9443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: serveroperator-controller-manager-metrics-svc
+  namespace: funcom-operators
+  labels:
+    control-plane: server-controller-manager
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: server-controller-manager
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: https
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: serveroperator-webhook-svc
+  namespace: funcom-operators
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: server-controller-manager
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: 9443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: utilitiesoperator-controller-manager-metrics-svc
+  namespace: funcom-operators
+  labels:
+    control-plane: utilities-controller-manager
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: utilities-controller-manager
+  ports:
+    - name: https
+      port: 8443
+      protocol: TCP
+      targetPort: https
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: utilitiesoperator-webhook-svc
+  namespace: funcom-operators
+spec:
+  type: ClusterIP
+  selector:
+    control-plane: utilities-controller-manager
+  ports:
+    - port: 443
+      protocol: TCP
+      targetPort: 9443
+
+# ===========================================================================
+# Deployment 1/4 — battlegroup operator
+# ===========================================================================
+# Owns: battlegroups, battlegroupstats, dataresets, serverrestarts, cachedfileoverlays,
+#       cachedfileoverlaynodes, fileoverlays.
+#
+# The only one of the four that carries default port numbers. Those are not internal
+# details — they surface as the addresses you actually connect to:
+#   15432  PostgreSQL
+#   18888  FileBrowser
+#   21111  PgHero
+# on the host's node-external-ip. Change them here and the world's endpoints move.
+#
+# --cfo-taints-ignore lists taints the cached-file-overlay controller tolerates while
+# deciding a node is usable. node.funcom.com/new is applied to freshly joined nodes;
+# node.kubernetes.io/unschedulable appears the moment anyone cordons the node. On a
+# single-node cluster, dropping these means overlay work stalls during any cordon.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: battlegroupoperator-controller-manager
+  namespace: funcom-operators
+  labels:
+    control-plane: battlegroup-controller-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: battlegroup-controller-manager
+  template:
+    metadata:
+      labels:
+        control-plane: battlegroup-controller-manager
+      annotations:
+        # so `kubectl logs <pod>` reaches the operator, not the noisy proxy sidecar
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      serviceAccountName: battlegroupoperator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: manager
+          image: "registry.funcom.com/funcom/self-hosting/igw-k8s-battlegroup-operator:${OPERATOR_VERSION}"
+          imagePullPolicy: IfNotPresent
+          command: [/app/operator]
+          args:
+            - --leader-elect
+            - --database-default-port=15432
+            - --filebrowser-default-port=18888
+            - --pghero-default-port=21111
+            - --zap-devel=false
+            - --zap-log-level=debug
+            - --zap-time-encoding=iso8601
+            - --bg-max-concurrent=2
+            - --dr-max-concurrent=2
+            - --sr-max-concurrent=2
+            - --cfo-taints-ignore=node.kubernetes.io/unschedulable,node.funcom.com/new
+          # No env: block anywhere in this file. These operators are configured purely by
+          # flags; adding environment variables is not a supported substitute.
+          ports:
+            - name: webhook-server
+              containerPort: 9443
+              protocol: TCP
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:                      # see "RESOURCES" in the file header
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+        - name: kube-rbac-proxy
+          image: quay.io/brancz/kube-rbac-proxy:v0.18.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --secure-listen-address=0.0.0.0:8443
+            - --upstream=http://127.0.0.1:8080/
+            - --logtostderr=true
+            - --v=10                      # very chatty; kept to match the original
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests: {cpu: 5m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+      volumes:
+        # Written by cert-manager from the Certificate in webhooks.yaml. Until that
+        # Certificate is Ready the pod sits in ContainerCreating — expected, self-healing.
+        - name: cert
+          secret:
+            secretName: battlegroupoperator-webhook-server-cert
+
+# ===========================================================================
+# Deployment 2/4 — database operator
+# ===========================================================================
+# Owns: databases, databasedeployments, databaseutilities, databaseoperations,
+#       databasebackups, databasebackupschedules, databaserestores, databasemigrates.
+#
+# --dbutil-supports-prometheus=false switches off the ServiceMonitor path. Leave it
+# false unless you actually run the Prometheus operator: the manager role grants
+# monitoring.coreos.com/servicemonitors, but without those CRDs installed the controller
+# would be creating objects the API server rejects.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: databaseoperator-controller-manager
+  namespace: funcom-operators
+  labels:
+    control-plane: database-controller-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: database-controller-manager
+  template:
+    metadata:
+      labels:
+        control-plane: database-controller-manager
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      serviceAccountName: databaseoperator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: manager
+          image: "registry.funcom.com/funcom/self-hosting/igw-k8s-database-operator:${OPERATOR_VERSION}"
+          imagePullPolicy: IfNotPresent
+          command: [/app/operator]
+          # Concurrency is 1, not the operator's built-in 2. This is not our
+          # invention: Funcom's own scripts/setup/operator.sh contains
+          # patch_database_operator(), which rewrites exactly these eight flags
+          # from 2 to 1 on every update. We hit the reason for it during a rebuild
+          # — with 2, two DatabaseUtility jobs run at once, both try to create the
+          # schema, and the loser dies on
+          #   duplicate key value violates unique constraint "pg_namespace_nspname_index"
+          # leaving the database half-initialised and the battlegroup stuck in
+          # Pending. Do not raise these to speed anything up.
+          args:
+            - --leader-elect
+            - --zap-devel=false
+            - --zap-log-level=debug
+            - --zap-time-encoding=iso8601
+            - --db-max-concurrent=1
+            - --dbdepl-max-concurrent=1
+            - --dbutil-max-concurrent=1
+            - --dbop-max-concurrent=1
+            - --dbb-max-concurrent=1
+            - --dbbs-max-concurrent=1
+            - --dbr-max-concurrent=1
+            - --dbm-max-concurrent=1
+            - --dbutil-supports-prometheus=false
+          ports:
+            - name: webhook-server
+              containerPort: 9443
+              protocol: TCP
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+        - name: kube-rbac-proxy
+          image: quay.io/brancz/kube-rbac-proxy:v0.18.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --secure-listen-address=0.0.0.0:8443
+            - --upstream=http://127.0.0.1:8080/
+            - --logtostderr=true
+            - --v=10
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests: {cpu: 5m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+      volumes:
+        - name: cert
+          secret:
+            secretName: databaseoperator-webhook-server-cert
+
+# ===========================================================================
+# Deployment 3/4 — server operator
+# ===========================================================================
+# Owns: servergroups, serversets, serversetscales, serverstats.
+#
+# This is the operator that creates the actual game server pods, and it is the reason
+# scheduler-config.yaml exists: it stamps schedulerName: memory-focused-scheduler onto
+# every pod it creates (taken from the ServerGroup spec in Funcom's world template) and
+# then leaves the binding to that scheduler profile. Fewest flags of the four; that is
+# not an omission.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: serveroperator-controller-manager
+  namespace: funcom-operators
+  labels:
+    control-plane: server-controller-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: server-controller-manager
+  template:
+    metadata:
+      labels:
+        control-plane: server-controller-manager
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      serviceAccountName: serveroperator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: manager
+          image: "registry.funcom.com/funcom/self-hosting/igw-k8s-server-operator:${OPERATOR_VERSION}"
+          imagePullPolicy: IfNotPresent
+          command: [/app/operator]
+          args:
+            - --leader-elect
+            - --zap-devel=false
+            - --zap-log-level=debug
+            - --zap-time-encoding=iso8601
+            - --sg-max-concurrent=2
+            - --ss-max-concurrent=2
+          ports:
+            - name: webhook-server
+              containerPort: 9443
+              protocol: TCP
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+        - name: kube-rbac-proxy
+          image: quay.io/brancz/kube-rbac-proxy:v0.18.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --secure-listen-address=0.0.0.0:8443
+            - --upstream=http://127.0.0.1:8080/
+            - --logtostderr=true
+            - --v=10
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests: {cpu: 5m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+      volumes:
+        - name: cert
+          secret:
+            secretName: serveroperator-webhook-server-cert
+
+# ===========================================================================
+# Deployment 4/4 — utilities operator
+# ===========================================================================
+# Owns: servergateways, battlegroupdirectors, battlegroupdirectorstats, filebrowsers,
+#       messagequeues, textrouters, imagepreheats.
+#
+# --fb-max-concurrent=1 is deliberately 1 while every other concurrency knob here is 2.
+# Reproduce it as 1: FileBrowser reconciliation touches shared volume state.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: utilitiesoperator-controller-manager
+  namespace: funcom-operators
+  labels:
+    control-plane: utilities-controller-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: utilities-controller-manager
+  template:
+    metadata:
+      labels:
+        control-plane: utilities-controller-manager
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      serviceAccountName: utilitiesoperator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: manager
+          image: "registry.funcom.com/funcom/self-hosting/igw-k8s-utilities-operator:${OPERATOR_VERSION}"
+          imagePullPolicy: IfNotPresent
+          command: [/app/operator]
+          args:
+            - --leader-elect
+            - --zap-devel=false
+            - --zap-log-level=debug
+            - --zap-time-encoding=iso8601
+            - --sgw-max-concurrent=2
+            - --bgd-max-concurrent=2
+            - --fb-max-concurrent=1
+            - --mq-max-concurrent=2
+            - --tr-max-concurrent=2
+          ports:
+            - name: webhook-server
+              containerPort: 9443
+              protocol: TCP
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+        - name: kube-rbac-proxy
+          image: quay.io/brancz/kube-rbac-proxy:v0.18.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - --secure-listen-address=0.0.0.0:8443
+            - --upstream=http://127.0.0.1:8080/
+            - --logtostderr=true
+            - --v=10
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          resources:
+            requests: {cpu: 5m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+      volumes:
+        - name: cert
+          secret:
+            secretName: utilitiesoperator-webhook-server-cert

@@ -1,0 +1,15 @@
+# The namespace every operator component lives in.
+#
+# The name is NOT freely choosable. It is baked into three places that must all agree:
+#   * the webhook Certificates' dnsNames  (<svc>.funcom-operators.svc)
+#   * the ValidatingWebhookConfigurations' clientConfig.service.namespace
+#   * the cert-manager.io/inject-ca-from annotations
+# and Funcom's own tooling (world.sh, battlegroup.sh) expects the operators here.
+# If you rename it, rename it in all of the above at once.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: funcom-operators
+  labels:
+    app.kubernetes.io/part-of: dune-awakening-self-hosted

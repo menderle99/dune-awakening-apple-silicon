@@ -12,6 +12,31 @@ logged out normally, and the world server ran without a restart. This is a resea
 supported deployment. If you just want to play, host it on x86-64 — it is faster, simpler, and
 nobody has to patch anything.
 
+## Quickstart
+
+```bash
+./scripts/dune-bootstrap.sh --token-file ~/my-token.txt
+```
+
+That is the whole thing. It creates the VM, downloads the server from Steam, installs k3s, applies
+the operators, works around the three Apple Silicon problems, creates the world and sets up the
+port forwarding. The only input it needs is your self-hosting token from
+`account.duneawakening.com` — everything else is fetched automatically.
+
+Things worth knowing before you start:
+
+- It needs **only the Linux depot**, which Steam serves anonymously. No Windows depot, no Hyper-V
+  disk image, no Windows licence. Getting to that point is most of what this repository is about.
+- Budget **around 40 minutes** and ~60 GB of disk. The 4.2 GB server image dominates.
+- Every phase is idempotent and individually callable, so an interrupted run resumes by starting it
+  again, and `./scripts/dune-bootstrap.sh network` alone fixes the forwarding after a VM restart
+  (which it does not survive).
+- `./scripts/dune-bootstrap.sh list` shows the eleven phases; `--from N` starts partway.
+- `./scripts/dune-teardown.sh` removes everything again, keeping the downloaded depot by default.
+
+Requirements are below, and one of them is not negotiable: **macOS 26 or newer**. On macOS 15 the
+server dies on `SIGILL` before anything else matters.
+
 ## Scope and disclaimer
 
 This repository contains documentation and scripts only. It does **not** contain, mirror, or

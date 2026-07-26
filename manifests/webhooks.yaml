@@ -1,0 +1,337 @@
+# Admission webhooks and the certificate chain that makes them trusted
+# =====================================================================
+#
+# Four ValidatingWebhookConfigurations holding seven webhooks in total — the battlegroup
+# operator brings four, the other three one each. There are no MutatingWebhookConfigurations
+# in this stack; the only mutating webhook on such a cluster belongs to cert-manager itself.
+#
+# TRUST CHAIN
+# -----------
+#   Issuer  operators-selfsigned-issuer          (selfSigned)
+#     └─ Certificate  <operator>-serving-cert
+#          ├─ secretName  <operator>-webhook-server-cert   (type kubernetes.io/tls)
+#          │    └─ mounted by the manager container at /tmp/k8s-webhook-server/serving-certs
+#          └─ read by cert-manager-cainjector, which writes the CA into
+#               webhooks[*].clientConfig.caBundle of the configuration carrying
+#               the annotation  cert-manager.io/inject-ca-from: funcom-operators/<cert>
+#
+# One shared selfSigned Issuer, four independent self-signed CAs — not one common CA.
+# No ClusterIssuer, no ACME, no external CA, nothing to back up: every restore of this
+# cluster mints fresh certificates.
+#
+# caBundle is intentionally absent below. Do not paste one in. cert-manager-cainjector
+# fills it at runtime and will overwrite anything you put there; if cainjector is not
+# running it stays empty and every affected custom resource becomes unusable.
+#
+# PREREQUISITES
+# -------------
+#   * cert-manager must be installed and all three of its deployments Available —
+#     controller, webhook, AND cainjector. cainjector is a separate deployment and is the
+#     one that matters here; a cluster with a healthy cert-manager controller but a
+#     crash-looping cainjector fails in a way that looks unrelated.
+#   * The four *-webhook-svc Services (operators.yaml) must exist with exactly these
+#     names — the dnsNames below are what gets signed, and a mismatch is an x509 error
+#     at admission time, not at apply time.
+#
+# ORDERING — READ THIS BEFORE APPLYING
+# ------------------------------------
+# Apply this file LAST, after operators.yaml. Every webhook here has
+# failurePolicy: Fail, so from the moment these objects exist until the operator pods are
+# Ready, the API server rejects CREATE, UPDATE *and* DELETE on battlegroups, dataresets,
+# serverrestarts, cachedfileoverlays, databaseoperations, servergroups and imagepreheats.
+# Nothing else in the cluster is affected — Deployments, Pods and so on are untouched.
+#
+# Two consequences worth internalising:
+#   * Do not run Funcom's world.sh until `kubectl rollout status` reports all four
+#     deployments available. Otherwise the BattleGroup CR create is rejected.
+#   * DELETE is validated too. Tearing the world down while the operator pods are already
+#     gone leaves custom resources that cannot be deleted. Delete the CRs first, or drop
+#     these configurations before scaling the operators away.
+#
+# Because the Certificates live in this same file and the manager containers mount the
+# Secrets they produce, applying operators.yaml first means the operator pods sit in
+# ContainerCreating for a few seconds ("secret not found") until cert-manager catches up.
+# That is expected and self-healing — the kubelet retries the mount.
+
+# ===========================================================================
+# 1. Issuer
+# ===========================================================================
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: operators-selfsigned-issuer
+  namespace: funcom-operators
+spec:
+  selfSigned: {}
+
+# ===========================================================================
+# 2. Serving certificates, one per operator
+# ===========================================================================
+# The two dnsNames are the in-cluster forms of the same Service. The API server dials
+# the short .svc form, so that one is the load-bearing entry; the .svc.cluster.local
+# form is included for anything that resolves the FQDN.
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: battlegroupoperator-serving-cert
+  namespace: funcom-operators
+spec:
+  issuerRef:
+    kind: Issuer
+    name: operators-selfsigned-issuer
+  secretName: battlegroupoperator-webhook-server-cert
+  dnsNames:
+    - battlegroupoperator-webhook-svc.funcom-operators.svc
+    - battlegroupoperator-webhook-svc.funcom-operators.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: databaseoperator-serving-cert
+  namespace: funcom-operators
+spec:
+  issuerRef:
+    kind: Issuer
+    name: operators-selfsigned-issuer
+  secretName: databaseoperator-webhook-server-cert
+  dnsNames:
+    - databaseoperator-webhook-svc.funcom-operators.svc
+    - databaseoperator-webhook-svc.funcom-operators.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: serveroperator-serving-cert
+  namespace: funcom-operators
+spec:
+  issuerRef:
+    kind: Issuer
+    name: operators-selfsigned-issuer
+  secretName: serveroperator-webhook-server-cert
+  dnsNames:
+    - serveroperator-webhook-svc.funcom-operators.svc
+    - serveroperator-webhook-svc.funcom-operators.svc.cluster.local
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: utilitiesoperator-serving-cert
+  namespace: funcom-operators
+spec:
+  issuerRef:
+    kind: Issuer
+    name: operators-selfsigned-issuer
+  secretName: utilitiesoperator-webhook-server-cert
+  dnsNames:
+    - utilitiesoperator-webhook-svc.funcom-operators.svc
+    - utilitiesoperator-webhook-svc.funcom-operators.svc.cluster.local
+
+# ===========================================================================
+# 3. ValidatingWebhookConfigurations
+# ===========================================================================
+# All seven webhooks share the same envelope:
+#   admissionReviewVersions [v1] · failurePolicy Fail · sideEffects None
+#   matchPolicy Equivalent · timeoutSeconds 10 · no namespace or object selector
+#   service port 443 (-> containerPort 9443) · apiGroups [igw.funcom.com] · apiVersions [v1]
+#   operations [CREATE, UPDATE, DELETE] · scope '*'
+#
+# Path convention is plain kubebuilder:
+#   /validate-<group, dots replaced by hyphens>-<version>-<kind, lowercase SINGULAR>
+#   igw.funcom.com -> igw-funcom-com
+#
+# Note the asymmetry: the PATH uses the singular kind, the `resources` list uses the
+# plural resource name. They are not typos of each other. Getting the path wrong yields a
+# 404 from the manager, which surfaces as a generic admission failure with no hint about
+# which side is wrong.
+
+# --- battlegroup operator: four webhooks -----------------------------------
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: battlegroupoperator-validating-webhook-configuration
+  annotations:
+    cert-manager.io/inject-ca-from: funcom-operators/battlegroupoperator-serving-cert
+webhooks:
+  - name: vbattlegroup.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: battlegroupoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-battlegroup
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [battlegroups]
+        scope: '*'
+  - name: vdatareset.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: battlegroupoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-datareset
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [dataresets]
+        scope: '*'
+  - name: vserverrestart.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: battlegroupoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-serverrestart
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [serverrestarts]
+        scope: '*'
+  # The odd one out, in two ways:
+  #   * the webhook name is plural (vcachedfileoverlayS) while the other six are singular
+  #   * it is the only webhook in the whole set that also intercepts a /status subresource
+  # The path stays singular regardless: .../v1-cachedfileoverlay
+  - name: vcachedfileoverlays.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: battlegroupoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-cachedfileoverlay
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources:
+          - cachedfileoverlays
+          - cachedfileoverlays/status
+        scope: '*'
+
+# --- database operator: one webhook ----------------------------------------
+# Only databaseoperations is validated. databases, databasedeployments, databasebackups
+# and the rest deliberately have no webhook — if you were expecting more, you are not
+# missing anything.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: databaseoperator-validating-webhook-configuration
+  annotations:
+    cert-manager.io/inject-ca-from: funcom-operators/databaseoperator-serving-cert
+webhooks:
+  - name: vdatabaseoperation.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: databaseoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-databaseoperation
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [databaseoperations]
+        scope: '*'
+
+# --- server operator: one webhook ------------------------------------------
+# servergroups only. serversets are managed by this operator but not webhook-validated.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: serveroperator-validating-webhook-configuration
+  annotations:
+    cert-manager.io/inject-ca-from: funcom-operators/serveroperator-serving-cert
+webhooks:
+  - name: vservergroup.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: serveroperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-servergroup
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [servergroups]
+        scope: '*'
+
+# --- utilities operator: one webhook ---------------------------------------
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: utilitiesoperator-validating-webhook-configuration
+  annotations:
+    cert-manager.io/inject-ca-from: funcom-operators/utilitiesoperator-serving-cert
+webhooks:
+  - name: vimagepreheat.kb.io
+    admissionReviewVersions: [v1]
+    failurePolicy: Fail
+    matchPolicy: Equivalent
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector: {}
+    objectSelector: {}
+    clientConfig:
+      service:
+        name: utilitiesoperator-webhook-svc
+        namespace: funcom-operators
+        port: 443
+        path: /validate-igw-funcom-com-v1-imagepreheat
+    rules:
+      - apiGroups: [igw.funcom.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [imagepreheats]
+        scope: '*'
