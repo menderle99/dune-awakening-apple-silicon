@@ -1,12 +1,10 @@
 # Dune: Awakening server on a Mac
 
-I have a gaming PC with 64 GB of RAM, and I wasn't sure it could host the server and still drive a
+TLTR: I have a gaming PC with 64 GB of RAM, and I wasn't sure it could host the server and run the client on my
 4K TV at settings I actually want to play at. But there was a perfectly good MacBook sitting on the
-desk doing nothing. So: server on the Mac, play on the PC.
+desk doing nothing. So I thought: server on the Mac, play on the PC?
 
-Everyone says that doesn't work. Every guide assumes x86-64, and the people who tried it on a Mac
-tried it in an emulator and found it unusably slow. It turns out there is a much better way, and
-after fixing one byte in the server binary it runs fine — a player can connect, spawn, craft, and
+At th end, after fixing one byte in the server binary it runs fine — a player can connect, spawn, craft, and
 get eaten by a sandworm, all smooth.
 
 This is a research result rather than a supported deployment. If you have spare x86-64 hardware,
@@ -52,13 +50,12 @@ Near the end it will ask for your macOS password once. That step sets up port fo
 Mac into the VM, which is the only thing that needs root on the Mac itself.
 
 When it finishes, the server appears in the game's **Experimental** tab in the server browser.
-There is no connect-by-IP — the server registers with Funcom and clients find it there.
 
 Only machines on your own network can join, because Funcom is told your Mac's LAN address. Letting
 friends in from outside means forwarding UDP 7777–7810 and TCP 31982 on your router and pointing
 the server at your public address with `--lan-ip`.
 
-## Everyday commands
+## Commands I used during debugging
 
 ```bash
 ./scripts/dune-status.sh          # is it up? are both maps joinable?
@@ -143,15 +140,3 @@ it normally does.
 
 Whether you want to modify your own installation is your decision and your risk. This is not legal
 advice.
-
-## Related work
-
-All x86-64, none covering ARM — and better starting points than this repository if you just want a
-server running.
-
-- [Official Funcom documentation](https://duneawakening.com/self-hosted-servers/) — Windows Pro + Hyper-V, the supported path.
-- [benninger.ca — Dune server on Proxmox/KVM](https://benninger.ca/posts/dune-awakening-server-proxmox/) — boots Funcom's disk image under KVM. The closest relative to this work.
-- [n0logic/dune-linux-tools](https://github.com/n0logic/dune-linux-tools) — bare-metal Debian + k3s.
-- [snapetech/DuneAwakeningSelfHost](https://github.com/snapetech/DuneAwakeningSelfHost) — Docker Compose ops toolkit.
-- [adainrivers/dune-dedicated-server-manager](https://github.com/adainrivers/dune-dedicated-server-manager) — admin GUI for a running server.
-- [CubeCoders AMP guide](https://discourse.cubecoders.com/t/dune-awakening-server-guide/40200) — managed deployment without Hyper-V.
