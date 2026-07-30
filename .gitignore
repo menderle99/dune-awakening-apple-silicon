@@ -19,3 +19,7 @@ t_deep
 crashlogs/
 __pycache__/
 .DS_Store
+
+# Build outputs of the atomic handler (rebuilt by bootstrap phase 7)
+scripts/atomic-emulation/unaligned_atomic.so
+scripts/atomic-emulation/repro
