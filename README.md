@@ -109,9 +109,11 @@ server is broken.
 
 ### NPCs jump forward once a second and wander out of their camps
 
-Not a Mac problem — I verified this one on native x86 too (see below). On build
-`2051294-0-shipping` (1.4.10.4) enemies get launched forward roughly once per second, leave their
-camps, and end up far out in the desert. The server log fills up with:
+**This is the emulation layer.** An earlier version of this README claimed the opposite — that the
+bug was a content regression and not Mac-specific. That was wrong, and the section below explains
+both the correct answer and why the earlier evidence was misleading. On build `2051294-0-shipping`
+(1.4.10.4) enemies get launched forward roughly once per second, leave their camps, and end up far
+out in the desert. The server log fills up with:
 
 ```
 LogBTTask_RunGASAbility: Warning: TryActivateAbility: Failed to find GameplayAbilitySpecHandle
@@ -152,13 +154,77 @@ Ai.Dune.debug.bPrintNavBuildMessage=1
 DuneAI=Verbose
 ```
 
-**Why I am confident this is not the emulation layer:** I ran the identical depot natively on x86
-(Windows/WSL2, Docker, same image, same logging) and compared. `Initializing DuneNavGrid` reports
-identical server extents, `Navmesh was built` is 0 on both, `Navmesh was rebuilt ... volume: (None)`
-appears on both, and `Failed to load AttractorSlot animations` occurs **exactly 1967 times on each
-platform**. A bit-identical error count rules out a runtime or emulation fault — these are
-properties of the shipped content. My current best explanation is a content regression in this
-build; a server I play on that runs an older build shows none of this.
+#### It is Rosetta. Here is the control matrix that shows it
+
+The behaviour tree only ticks when a player makes the NPCs relevant. Before anyone logs in the log
+is silent — I measured it: first login at log line 4376, first `GA_SuspensorJump` warning at line
+4408. **Any comparison based on boot logs alone therefore proves nothing**, which is exactly the
+mistake the previous version of this section made: it compared two idle servers, found identical
+error counts (including a satisfying "exactly 1967 times on both platforms"), and concluded the
+runtime was innocent. Those counts are real, but they are properties of map loading, not of the
+navigation the NPCs need.
+
+With a player actually logged in, four runs separate the variables cleanly:
+
+| Run | Platform | One-byte atomics patch | Config | NPCs |
+|---|---|---|---|---|
+| our k3s stack | Rosetta | yes (required, else SIGBUS) | ours | **jump** |
+| Red-Blink docker stack | Rosetta | yes (required) | Red-Blink's | **jump** |
+| Red-Blink docker stack | native x86 | no (stock binary) | Red-Blink's | walk normally |
+| Red-Blink docker stack | native x86 | **yes** | Red-Blink's | **walk normally** |
+
+The third run clears our own orchestration; the fourth clears the one-byte patch, which until then
+was the only binary difference between a healthy and a broken server. What remains is the
+translation layer.
+
+#### What has been ruled out, and how
+
+- **Server files / build** — the bug reproduces with a completely independent stack on the same
+  Steam manifest, and disappears on native x86 with that same stack.
+- **Rosetta's arithmetic** — two differential test binaries, built with `zig cc -target
+  x86_64-linux-musl -static` and run bit-for-bit against native x86: SSE/AVX2 min/max NaN and
+  signed-zero semantics, float→int conversion overflow (x86 returns `0x80000000`, ARM saturates),
+  `dpps` summation order, `ptest`, `blendv`, all four rounding modes, variable shifts with
+  out-of-range counts, denormals and MXCSR. **Bit-identical in every case.** The only divergence is
+  `vrsqrtps`/`vrcpps` by ~1 ULP, which the x86 spec explicitly permits and which the navigation
+  code does not use.
+- **Unaligned atomics** — the known Rosetta defect, and the reason the one-byte patch exists at
+  all, is not involved in this path: the stuck check contains exactly two atomic instructions, both
+  a 4-byte-aligned refcount.
+- **AI budgeting and frame starvation** — `Ai.Dune.EnableBudgetingSystem` is off by default;
+  lifting the server's 20 FPS cap at runtime (`t.MaxFPS 0`) made the jump rate go *up* from 250 to
+  350 per minute, and multiplying Mercuna's per-frame job budgets by eight changed nothing.
+- **Replication** — the NPCs hop hundreds of metres out of their camps and then aggro and shoot at
+  the player from there, so server and client agree on their positions.
+- **Endless nav rebuilds** — the rebuild rate is zero once the map has settled.
+
+#### Where the fault actually sits
+
+`UBTService_CheckIsStuck::TickNode` (module offset `0xcaa3a00`, confirmed through the vtable
+relocation) does not contain the interesting logic. What earlier analysis took for four Mercuna
+checks there is the generic UE5 `Cast<T>()`/`IsValid()` idiom, a byte pattern that occurs dozens of
+times in the binary. The real checks live one level down, in the Mercuna function at `0xbbf1210`:
+
+1. `0xbbf12ff` — is there a native nav-graph instance?
+2. `0xbbf131c` — handle tag against vtable `+0x980` (this is a compile-time constant, not the
+   "generation counter" earlier notes assumed)
+3. `0xbbf1324`–`0xbbf13b1` — TSet lookup of the handle
+4. `0xbbf14e0` — the native grid query through vtable `+0x298`
+
+All three failure exits write the same zero, and only then does `TickNode` set blackboard key
+`0x1e` (`IsStuck`). There are no float→int conversions anywhere in that path, which is consistent
+with the differential tests. By elimination the likely failure is step 1 — **no native ground nav
+graph exists** — which also explains why the NPCs do not move at all once the stuck check is
+disabled, and why `Navmesh was rebuilt ... bSuccess: 1` was never worth anything: it reports a
+different layer than the one the query needs.
+
+Mercuna's own diagnostics cannot help here. Every `mer.*` console command is compiled out of the
+shipping server (`mer.Grid.SaveOBJ`, `mer.Grid.Rebuild`, `mer.Logging.*` all answer "Command not
+recognized"); only the CVars survive, and `Mercuna_*.log` stays at its 204-byte banner even at
+verbose level. The banner is still worth reading — it identifies the middleware as Mercuna 3.2.1,
+Release, built with `MER_NO_ASSERT MER_USE_SSE MER_USE_SSE4` on UE 5.2.1.
+
+**Status: not fixed.** `Ai.Dune.CheckIsStuck=0` remains a symptom switch, not a repair.
 
 ### When the server vanishes from the browser
 
