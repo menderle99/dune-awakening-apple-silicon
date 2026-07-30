@@ -673,6 +673,15 @@ EOF
 # perfectly healthy.
 
 k3s_config_yaml() {
+    # The address the apiserver advertises has to be one the VM actually owns.
+    # Derive it the same way the kernel picks a source address for outbound
+    # traffic, and fall back to whatever colima reported.
+    local node_ip
+    node_ip="$(vmq sh -c \
+        "ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1); exit}}'" \
+        2>/dev/null | tr -d ' \r\n')"
+    [ -n "$node_ip" ] || node_ip="$VM_IP"
+
     cat <<EOF
 # Written by dune-bootstrap.sh — do not hand-edit, it is regenerated.
 #
@@ -680,6 +689,29 @@ k3s_config_yaml() {
 # address the game client is told to connect to. It must be the Mac's LAN
 # address, not the VM's.
 node-external-ip: $LAN_IP
+# ...but that address must NOT also be the one the apiserver advertises inside
+# the cluster: the VM does not own it, so default/kubernetes would point at an
+# unreachable endpoint. Every pod that talks to the API then dies in
+# CrashLoopBackOff after a VM restart — the four Funcom operators,
+# cert-manager-cainjector, local-path-provisioner, metrics-server — while the
+# game's own pods keep running, which makes it look like cluster corruption.
+# Measured 30.07.2026: endpoint was 192.168.0.67:6443 and every pod reported
+# "dial tcp 10.43.0.1:443: i/o timeout". Pinning both to the VM's own address
+# fixes it. NOTE: an already-broken cluster also needs the stale endpoint
+# object removed once — k3s adds the new address but keeps the old one:
+#   kubectl delete endpoints kubernetes -n default
+#   kubectl delete endpointslice -n default -l kubernetes.io/service-name=kubernetes
+advertise-address: $node_ip
+node-ip: $node_ip
+# kine, k3s' SQLite-Schicht, benutzt standardmässig _synchronous=NORMAL. In dem
+# Modus darf SQLite einen bereits bestätigten Commit nach einem harten Stopp
+# ZURÜCKROLLEN — ohne Korruption, aber mit Datenverlust. Das erklärt die alten
+# Schäden "Namespaces/CRDs weg, Datei aber heil". FULL fsynct jeden Commit, damit
+# übersteht der Datastore auch abruptes Ausschalten der VM (macOS-Update,
+# Stromausfall, colima stop --force). Preis: mehr fsync-Last, auf NVMe irrelevant.
+# NEBENWIRKUNG: ein gesetztes datastore-endpoint verhindert die automatische
+# Migration von SQLite auf embedded etcd.
+datastore-endpoint: "sqlite:///var/lib/rancher/k3s/server/db/state.db?_journal_mode=WAL&_synchronous=FULL&_busy_timeout=30000&_txlock=immediate"
 kube-scheduler-arg:
 - config=/etc/rancher/k3s/scheduler.yaml
 # Deliberately aggressive: on a small VM disk the defaults start evicting pods
@@ -736,6 +768,65 @@ wait_for_node_ready() {
     return 1
 }
 
+# Ein systemd-Dienst, der beim Herunterfahren der VM die SQLite-WAL des
+# k3s-Datastores eincheckt. "systemctl stop k3s" tut das NICHT (gemessen
+# 30.07.2026: die WAL blieb byte-genau bei 18 MB), und k3s' Unit hat
+# KillMode=process ohne TimeoutStopSec. Zusammen mit _synchronous=FULL in der
+# config.yaml braucht es damit KEINE Disziplin des Nutzers mehr: ein geordneter
+# Stopp checkpointet automatisch, ein harter Stopp kann nichts mehr verlieren.
+install_checkpoint_unit() {
+    local script unit
+    script='#!/bin/sh
+DB=/var/lib/rancher/k3s/server/db/state.db
+[ -f "$DB" ] || exit 0
+systemctl is-active --quiet k3s && systemctl stop k3s
+python3 -c "
+import sqlite3, sys, os
+p = sys.argv[1]
+try:
+    c = sqlite3.connect(p, timeout=30)
+    r = c.execute(\"PRAGMA wal_checkpoint(TRUNCATE);\").fetchone()
+    c.close()
+    w = p + \"-wal\"
+    print(\"checkpoint\", r, \"wal:\", os.path.getsize(w) if os.path.exists(w) else 0)
+except Exception as e:
+    print(\"FEHLER:\", e)
+" "$DB" 2>&1 | logger -t dune-checkpoint
+sync
+exit 0'
+    unit='[Unit]
+Description=Checkpoint k3s SQLite datastore before shutdown
+DefaultDependencies=no
+After=k3s.service
+Requires=local-fs.target
+Before=shutdown.target umount.target final.target
+RequiresMountsFor=/var/lib/rancher
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/dune-k3s-checkpoint
+
+[Install]
+WantedBy=multi-user.target'
+
+    if vm_file_matches /usr/local/bin/dune-k3s-checkpoint "$script" \
+       && vm_file_matches /etc/systemd/system/dune-k3s-checkpoint.service "$unit"; then
+        skip "shutdown checkpoint unit unchanged"
+        return 0
+    fi
+    info "installing the shutdown checkpoint unit (protects the datastore)"
+    printf '%s\n' "$script" | vm_write_file /usr/local/bin/dune-k3s-checkpoint 0755 \
+        || die "could not write /usr/local/bin/dune-k3s-checkpoint"
+    printf '%s\n' "$unit" | vm_write_file /etc/systemd/system/dune-k3s-checkpoint.service 0644 \
+        || die "could not write the checkpoint unit"
+    vmq sudo systemctl daemon-reload || die "systemctl daemon-reload failed"
+    vmq sudo systemctl enable --now dune-k3s-checkpoint.service >/dev/null 2>&1 \
+        || warn "could not enable dune-k3s-checkpoint.service"
+    ok "shutdown checkpoint unit active"
+}
+
 phase_k3s() {
     banner "4 · k3s configuration"
 
@@ -763,6 +854,8 @@ phase_k3s() {
             || die "could not write /etc/rancher/k3s/config.yaml in the VM"
         changed=1
     fi
+
+    install_checkpoint_unit
 
     local ext_ip
     ext_ip="$(trim "$(k get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="ExternalIP")].address}' 2>/dev/null || true)")"
@@ -1079,7 +1172,6 @@ EOF
         sleep 5; waited=$((waited + 5))
     done
     ok "all webhook CA bundles injected"
-    [ "$empty" -eq 0 ] && ok "webhook CA bundles injected"
 
     operators_ready || die "operators are applied but not all Available"
     ok "operators running"
@@ -1216,26 +1308,115 @@ EOF
     import_tarball "$(basename "$armtar")" || die "containerd import failed for the RabbitMQ hybrid"
 }
 
-apply_binary_patch() {
-    info "applying the one-byte Rosetta fix to the unpacked server layers"
-    if [ "$COLIMA_PROFILE" != "default" ]; then
-        warn "dune-patch.sh always talks to the default colima profile — skipping"
+# Build the SIGBUS handler that emulates the unaligned atomic properly.
+#
+# This replaces the old one-byte f0->90 patch. That patch removed the *fault* by
+# removing the *atomicity*, and the cost is not theoretical: measured in the real
+# server image, eight threads incrementing the same granule-crossing counter
+# 100000 times each landed at 211501 of 800000 — 74 % of the property-dirty
+# marks, and with them their replication updates, silently dropped. The handler
+# reaches exactly 800000.
+#
+# Build note: zig cannot be used here. `zig cc -target x86_64-linux-gnu` produces
+# an ELF that Rosetta rejects with "rosetta error: bss_size overflow" (the BSS is
+# a few hundred bytes; it is the segment layout), and zig rejects the linker
+# flags that would change it. A static musl build does run, but LD_PRELOAD has no
+# effect on static binaries. So we build with the target distribution's own gcc
+# inside an amd64 container.
+build_atomic_handler() {
+    local src="$SCRIPT_PATH/atomic-emulation/unaligned_atomic.c"
+    local stage="$DEPOT_ROOT/atomic"
+    local so="$stage/unaligned_atomic.so"
+
+    [ -f "$src" ] || die "missing $src — the atomic handler source is part of this repo"
+
+    if [ -f "$so" ] && [ "$so" -nt "$src" ] && [ "$FORCE" != "1" ]; then
+        skip "atomic handler already built ($so)"
         return 0
     fi
-    local out
-    set +e
-    out="$("$SCRIPT_PATH/dune-patch.sh" apply 2>&1)"
-    local rc=$?
-    set -e
-    printf '%s\n' "$out" | sed 's/^/    /'
-    if [ $rc -ne 0 ]; then
-        warn "the server binary is not unpacked yet — phase 10 runs the patch again"
+
+    info "building the unaligned-atomic SIGBUS handler with the target gcc"
+    mkdir -p "$stage"
+    cp "$src" "$stage/" || die "could not stage $src"
+    docker_env
+    docker run --rm --platform linux/amd64 \
+        -v "$stage:/src" -w /src ubuntu:24.04 \
+        sh -c 'apt-get update -qq >/dev/null 2>&1 \
+               && apt-get install -y -qq gcc >/dev/null 2>&1 \
+               && gcc -shared -fPIC -O2 -o unaligned_atomic.so unaligned_atomic.c' \
+        || die "could not build unaligned_atomic.so"
+    [ -s "$so" ] || die "the handler build produced no output"
+    ok "handler built ($(wc -c <"$so" | tr -d ' ') bytes)"
+}
+
+# Put the handler where the game server can load it and tell the server pods to
+# preload it. Both steps need the world to exist, so this runs in phase 10.
+#
+# The .so goes on the PVC rather than into the image: it then survives image
+# re-imports and pod re-creation, which is exactly what the old byte patch did
+# not. The environment variable is delivered through a labelled secret — the
+# ServerSets carry `envSecretSelectors` matching
+# igw.funcom.com/env-for-server=default, so nothing operator-managed is touched.
+install_atomic_handler() {
+    local so="$DEPOT_ROOT/atomic/unaligned_atomic.so"
+    local ns pvc
+    [ -f "$so" ] || { warn "no built handler at $so — run phase 7"; return 0; }
+    ns="$(world_namespace)"
+    [ -n "$ns" ] || { warn "no world namespace yet — skipping handler install"; return 0; }
+
+    pvc="$(trim "$(vmq sudo sh -c \
+        "ls -d /var/lib/rancher/k3s/storage/*-pvc/Saved 2>/dev/null | head -1")")"
+    if [ -z "$pvc" ]; then
+        warn "the game PVC is not mounted yet — re-run phase 10 once the pods have started"
         return 0
     fi
-    if printf '%s' "$out" | grep -q '^SKIP'; then
-        warn "dune-patch.sh skipped a layer it did not recognise — read its output above"
+
+    info "installing the atomic handler onto the game volume"
+    # $DEPOT_ROOT lives under $HOME, and colima mounts $HOME into the VM at the
+    # same path — so the VM can read the built handler directly.
+    vmq sudo cp "$so" "$pvc/unaligned_atomic.so" \
+        || die "could not copy the handler onto the PVC"
+    vmq sudo sh -c "chown 1000:nogroup '$pvc/unaligned_atomic.so'; chmod 0755 '$pvc/unaligned_atomic.so'" \
+        || warn "could not fix ownership of the handler"
+
+    # Build the manifest locally and feed it to a single kubectl. Generating it
+    # with one VM call and piping into a second one does not work — the YAML
+    # never reaches the second command's stdin ("no objects passed to apply").
+    info "publishing LD_PRELOAD through a labelled secret"
+    # Write the manifest into the VM first and apply it from there: the kubectl
+    # wrapper runs over `colima ssh` and does not forward stdin, so piping a
+    # manifest into `k apply -f -` silently yields "no objects passed to apply".
+    printf '%s\n' \
+"apiVersion: v1
+kind: Secret
+metadata:
+  name: rosetta-atomic-env
+  namespace: $ns
+  labels:
+    igw.funcom.com/env-for-server: default
+type: Opaque
+stringData:
+  LD_PRELOAD: /home/dune/server/DuneSandbox/Saved/unaligned_atomic.so" \
+        | vm_write_file /tmp/rosetta-atomic-env.yaml 0600 \
+        || die "could not stage the secret manifest in the VM"
+    k apply -f /tmp/rosetta-atomic-env.yaml >/dev/null \
+        || die "could not apply the rosetta-atomic-env secret"
+
+    # The handler only helps if the instruction still faults. If an older run of
+    # this repo left the one-byte patch in place, nothing faults, the handler
+    # never fires, and the increments are lost again — with no visible symptom.
+    local patched
+    patched="$(trim "$(vmq sudo sh -c \
+        "find /var/lib/rancher/k3s/agent/containerd -maxdepth 12 -path '*/home/dune/server/DuneSandbox/Binaries/Linux/DuneSandboxServer-Linux-Shipping' -exec od -An -tx1 -j 167649049 -N 1 {} \; 2>/dev/null | tr -d ' ' | grep -c '^90$' || true")")"
+    if [ "${patched:-0}" != "0" ]; then
+        warn "$patched layer(s) still carry the old one-byte patch — reverting them"
+        vmq sudo sh -c "for f in \$(find /var/lib/rancher/k3s/agent/containerd -maxdepth 12 -path '*/home/dune/server/DuneSandbox/Binaries/Linux/DuneSandboxServer-Linux-Shipping' 2>/dev/null); do
+            if [ \"\$(od -An -tx1 -j 167649049 -N 1 \"\$f\" | tr -d ' \n')\" = '90' ]; then
+                cp \"\$f\" \"\$f.tmp\" && printf '\\360' | dd of=\"\$f.tmp\" bs=1 seek=167649049 count=1 conv=notrunc status=none && mv \"\$f.tmp\" \"\$f\"
+            fi
+        done" || warn "could not revert the byte patch"
     fi
-    return 0
+    ok "atomic handler active (LD_PRELOAD via rosetta-atomic-env)"
 }
 
 phase_fixes() {
@@ -1247,7 +1428,7 @@ phase_fixes() {
 
     fix_db_utils
     fix_rabbitmq
-    apply_binary_patch
+    build_atomic_handler
     ok "fixes applied"
 }
 
@@ -1800,21 +1981,19 @@ phase_verify() {
 
     phase_world_done || die "there is no world to verify — run phase 8"
 
-    # The one-byte fix lives in the unpacked containerd layer, not in the image,
-    # so it has to be re-applied whenever the layer is re-created. By now the
-    # server image is certainly unpacked.
-    local out
-    set +e
-    out="$("$SCRIPT_PATH/dune-patch.sh" apply 2>&1)"
-    set -e
-    printf '%s\n' "$out" | sed 's/^/    /'
-    if printf '%s' "$out" | grep -q '^DONE'; then
-        local ns pod
-        ns="$(world_namespace)"
-        pod="$(trim "$(k get pods -n "$ns" --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | grep sg-survival | head -1)")"
-        if [ -n "$pod" ]; then
-            info "the patch changed a layer — restarting $pod so it picks it up"
-            k delete pod -n "$ns" "$pod" >/dev/null 2>&1 || true
+    # The atomic handler replaces the old one-byte patch. It needs the world to
+    # exist (PVC + namespace), so it is installed here rather than in phase 7.
+    # Installing it changes the pod environment, so any server that is already
+    # running has to be recycled before it can pick the handler up.
+    install_atomic_handler
+    local sv_ns sv_pod
+    sv_ns="$(world_namespace)"
+    sv_pod="$(trim "$(k get pods -n "$sv_ns" --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | grep sg-survival | head -1)")"
+    if [ -n "$sv_pod" ]; then
+        if ! k get pod -n "$sv_ns" "$sv_pod" -o jsonpath='{.spec.containers[*].env[*].name}' 2>/dev/null \
+             | tr ' ' '\n' | grep -qx LD_PRELOAD; then
+            info "restarting $sv_pod so it starts with the handler preloaded"
+            k delete pod -n "$sv_ns" "$sv_pod" >/dev/null 2>&1 || true
         fi
     fi
 
@@ -1869,8 +2048,11 @@ ${C_BOLD}Day to day${C_RESET}
 ${C_BOLD}After every VM restart${C_RESET}
   ./scripts/dune-bootstrap.sh network         pf, DNAT and the return route are
                                               not persistent
-  ./scripts/dune-patch.sh                     re-apply the one-byte fix if the
-                                              server image was re-unpacked
+  (nothing — the unaligned-atomic handler lives on the game volume and is
+   delivered through the rosetta-atomic-env secret, so it survives image
+   re-imports and pod re-creation. Do NOT run scripts/dune-patch.sh on a
+   cluster that uses the handler: the byte patch stops the fault, the handler
+   then never fires, and increments are silently lost again.)
 EOF
 }
 
